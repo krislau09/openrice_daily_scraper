@@ -3,9 +3,11 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+import gdown
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
@@ -16,7 +18,7 @@ from shapely.geometry import Point, shape
 from shapely.prepared import prep
 
 # -----------------------------------------------------------------------------
-# App Configuration & Google Sheets Sources
+# App Configuration & Google Drive / Sheets Sources
 # -----------------------------------------------------------------------------
 st.set_page_config(page_title="OpenRice Reconciliation Portal", layout="wide")
 st.title("OpenRice & Salesforce Data Matching Portal")
@@ -25,7 +27,11 @@ BASE_DIR = Path(__file__).parent
 OUTPUT_DIR = BASE_DIR / "output"
 SCRIPT_PATH = BASE_DIR / "openrice_daily.py"
 
-# Google Sheets CSV Export URLs (Requires "Anyone with the link" view access)
+# Google Drive Folder ID for Past Output Records
+PAST_OUTPUT_GDRIVE_FOLDER_ID = "1e2Z_RxF4T6ll89Y7ZuOVTI2T-GGA4KJQ"
+PAST_OUTPUT_GDRIVE_URL = f"https://drive.google.com/drive/folders/{PAST_OUTPUT_GDRIVE_FOLDER_ID}"
+
+# Google Sheets CSV Export URLs
 AREA_POLYGON_GSHEET_URL = (
     "https://docs.google.com/spreadsheets/d/"
     "1jpXdwOEUp9R3VT68CO3lpXAo9-dfvZCdt7jcFRDS-R4/export?format=csv&gid=0"
@@ -87,7 +93,7 @@ def load_area_polygons(gsheet_url: str):
     try:
         poly_df = pd.read_csv(gsheet_url)
     except Exception as e:
-        st.warning(f"Could not load Area Polygon Google Sheet (ensure public link sharing is enabled): {e}")
+        st.warning(f"Could not load Area Polygon Google Sheet: {e}")
         return []
 
     if poly_df.empty:
@@ -140,7 +146,7 @@ def load_cuisine_dictionary(gsheet_url: str) -> dict:
     try:
         df = pd.read_csv(gsheet_url)
     except Exception as e:
-        st.warning(f"Could not load Cuisine Dictionary Google Sheet (ensure public link sharing is enabled): {e}")
+        st.warning(f"Could not load Cuisine Dictionary Google Sheet: {e}")
         return {}
 
     if df.empty:
@@ -186,12 +192,39 @@ def get_first_cuisine(raw_cuisine: str) -> str:
     return ""
 
 
-def build_scraped_poi_index() -> dict:
-    """Builds an index of all scraped records by poi_id from session state and local output/ CSVs."""
+@st.cache_data(ttl=1800)
+def fetch_gdrive_poi_index(folder_url: str) -> dict:
+    """Downloads CSV snapshots from the public Google Drive folder and indexes by poi_id."""
     poi_index = {}
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            gdown.download_folder(url=folder_url, output=tmp_dir, quiet=True, use_cookies=False)
+            csv_files = sorted(Path(tmp_dir).rglob("openrice_hk_*.csv"))
+            for p in csv_files:
+                try:
+                    df = pd.read_csv(p, dtype=str).fillna("")
+                    poi_col = next((c for c in df.columns if c.lower().strip() in ["poi_id", "id", "poi"]), None)
+                    if poi_col:
+                        for _, row in df.iterrows():
+                            pid = str(row[poi_col]).strip()
+                            if pid:
+                                poi_index[pid] = row.to_dict()
+                except Exception:
+                    continue
+    except Exception as e:
+        st.warning(f"Could not sync past output records from Google Drive folder: {e}")
+    return poi_index
+
+
+def build_scraped_poi_index() -> dict:
+    """Builds an index of scraped records from Google Drive, local output/, and active session."""
+    # 1. Fetch historical records from Google Drive folder
+    poi_index = dict(fetch_gdrive_poi_index(PAST_OUTPUT_GDRIVE_URL))
+
+    # 2. Overlay any local output/ CSVs if running locally
     if OUTPUT_DIR.exists():
-        csv_files = sorted(OUTPUT_DIR.glob("openrice_hk_*.csv"), reverse=True)
-        for p in reversed(csv_files):
+        csv_files = sorted(OUTPUT_DIR.glob("openrice_hk_*.csv"))
+        for p in csv_files:
             try:
                 df = pd.read_csv(p, dtype=str).fillna("")
                 poi_col = next((c for c in df.columns if c.lower().strip() in ["poi_id", "id", "poi"]), None)
@@ -203,6 +236,7 @@ def build_scraped_poi_index() -> dict:
             except Exception:
                 continue
 
+    # 3. Overlay current active session DataFrame
     if st.session_state.scraped_df is not None:
         df_mem = st.session_state.scraped_df.copy().fillna("")
         poi_col = next((c for c in df_mem.columns if c.lower().strip() in ["poi_id", "id", "poi"]), None)
@@ -216,10 +250,14 @@ def build_scraped_poi_index() -> dict:
 
 
 # -----------------------------------------------------------------------------
-# STEP 1: Load OpenRice Scraped Data (Upload CSV for Cloud or Run Local Scraper)
+# STEP 1: Load OpenRice Scraped Data
 # -----------------------------------------------------------------------------
 st.subheader("Step 1: Load OpenRice Scraped Data")
-st.info("The application automatically filters for **new restaurants only** (excluding any records with a `previous_scraped_date`).")
+col_info, col_drive_link = st.columns([3, 1])
+with col_info:
+    st.info("The application automatically filters for **new restaurants only** (excluding records with a `previous_scraped_date`).")
+with col_drive_link:
+    st.link_button("Open Past Outputs (Drive)", url=PAST_OUTPUT_GDRIVE_URL, use_container_width=True)
 
 tab_cloud_upload, tab_local_run = st.tabs(["Upload Scraped CSV (Online / Cloud)", "Run Local Scraper Script"])
 
@@ -662,7 +700,7 @@ st.divider()
 
 
 # -----------------------------------------------------------------------------
-# STEP 7: Export Final Data Files (Enriched via Google Sheets)
+# STEP 7: Export Final Data Files (Enriched via Google Drive & Google Sheets)
 # -----------------------------------------------------------------------------
 st.subheader("Step 7: Export Processed Reports")
 
@@ -689,16 +727,10 @@ if st.session_state.checked_master_df is not None:
         st.write(f"Found **{len(filtered_leads_master):,}** records marked as `not_found_in_sf`.")
 
         if len(filtered_leads_master) > 0:
-            # Load reference dictionaries directly from Google Sheets
-            polygons_data = load_area_polygons(AREA_POLYGON_GSHEET_URL)
-            cuisine_dict = load_cuisine_dictionary(CUISINE_DICT_GSHEET_URL)
-            poi_index = build_scraped_poi_index()
-
-            if not poi_index:
-                st.warning(
-                    "Original scraped CSV is not currently loaded in Step 1. "
-                    "Re-upload your scraped CSV in Step 1 if you need phone numbers, coordinates, or cuisines populated."
-                )
+            with st.spinner("Loading reference tables and past scrape snapshots from Google Drive..."):
+                polygons_data = load_area_polygons(AREA_POLYGON_GSHEET_URL)
+                cuisine_dict = load_cuisine_dictionary(CUISINE_DICT_GSHEET_URL)
+                poi_index = build_scraped_poi_index()
 
             lead_rows = []
             for _, m_row in filtered_leads_master.iterrows():
