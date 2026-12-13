@@ -1,6 +1,7 @@
 import io
 import json
 import re
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -216,7 +217,9 @@ with col_run:
                 st.session_state.scraped_df = new_df
                 st.success(f"Scrape complete! Found **{len(new_df):,}** new restaurants (Total cached in Google Sheet: **{len(all_df):,}**).")
             except Exception as e:
-                st.error(f"Scraper encountered an error: {e}")
+                st.error(f"Scraper encountered an error ({type(e).__name__}): {e}")
+                with st.expander("View Full Error Traceback", expanded=True):
+                    st.code(traceback.format_exc())
 
 with col_load:
     if st.button("Load Latest 'New_Today' from Google Sheet", use_container_width=True):
@@ -228,7 +231,9 @@ with col_load:
                 st.session_state.all_history_df = all_df
                 st.success(f"Loaded **{len(new_df):,}** records from `New_Today` (Total cached: **{len(all_df):,}**).")
             except Exception as e:
-                st.error(f"Could not read Google Sheet: {e}")
+                st.error(f"Could not read Google Sheet ({type(e).__name__}): {e}")
+                with st.expander("View Full Error Traceback", expanded=True):
+                    st.code(traceback.format_exc())
 
 if st.session_state.scraped_df is not None:
     with st.expander(f"Preview New Scraped Records ({len(st.session_state.scraped_df):,} rows)"):
