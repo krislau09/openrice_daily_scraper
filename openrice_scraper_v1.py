@@ -28,7 +28,6 @@ from gsheet_storage import read_sheet_df, write_sheet_df
 
 BASE_URL = "https://www.openrice.com"
 LISTING_URL = "https://www.openrice.com/en/hongkong/restaurants?conditionId=2005"
-PROFILE_DIR = Path(tempfile.gettempdir()) / "openrice_browser_profile"
 
 PRICE_RANGE_IDS = [1, 2, 3, 4, 5, 6]
 MAIN_DISTRICTS = ["hong-kong-island", "kowloon", "new-territories", "outlying-islands"]
@@ -95,7 +94,7 @@ def get_chromium_executable() -> Optional[str]:
     """Finds system Chromium (from packages.txt on Streamlit Cloud) or Playwright's bundled Chromium."""
     for candidate in ["/usr/bin/chromium", "/usr/bin/chromium-browser", shutil.which("chromium")]:
         if candidate and Path(candidate).exists():
-            log.info("Using system Chromium at: %s", candidate)
+            log.info("Found system Chromium at: %s", candidate)
             return candidate
     try:
         with sync_playwright() as pw:
@@ -568,7 +567,6 @@ def enrich_with_details(context: BrowserContext, cards: list[dict],
     DETAIL_MARKER = "h1, .pdhs-name, [class*='pdhs-'], .pdhs-filter-tags-section-item, [class*='poi-name']"
 
     for i, card in enumerate(cards, 1):
-        # Double-guard: ensure already-scraped POI ID is never visited
         if normalize_poi_key(card["poi_id"]) in existing_keys:
             log.info("Skipping already-cached POI %s (%s)", card["poi_id"], card["name"])
             continue
@@ -649,7 +647,6 @@ def write_csv(df: pd.DataFrame, output_path: Path) -> None:
 def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
         output_dir: str = "output") -> tuple[pd.DataFrame, pd.DataFrame]:
     chromium_exe = get_chromium_executable()
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
 
     # 1. Load existing historical cache from Google Sheets (fail-fast if connection fails)
     log.info("Loading historical scraped cache from Google Sheet (%s)...", ALL_SCRAPED_TAB)
@@ -670,24 +667,38 @@ def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
              len(existing_keys), ALL_SCRAPED_TAB)
 
     with sync_playwright() as pw:
-        launch_kwargs = dict(
-            user_data_dir=str(PROFILE_DIR),
-            headless=not headed,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-            ],
+        launch_args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+        ]
+
+        browser = None
+        candidates = [chromium_exe, None] if chromium_exe else [None]
+        last_err = None
+        for exe_path in candidates:
+            try:
+                kwargs = dict(headless=not headed, args=launch_args)
+                if exe_path:
+                    kwargs["executable_path"] = exe_path
+                browser = pw.chromium.launch(**kwargs)
+                log.info("Browser launched successfully (executable=%s)", exe_path or "playwright-bundled")
+                break
+            except Exception as e:
+                last_err = e
+                log.warning("Browser launch failed with executable=%s: %s", exe_path, e)
+
+        if browser is None:
+            raise RuntimeError(f"Could not launch Chromium on this server: {last_err}")
+
+        context = browser.new_context(
             user_agent=USER_AGENT,
             viewport={"width": 1366, "height": 900},
             locale="en-US",
             timezone_id="Asia/Hong_Kong",
         )
-        if chromium_exe:
-            launch_kwargs["executable_path"] = chromium_exe
-
-        context = pw.chromium.launch_persistent_context(**launch_kwargs)
         Stealth().use_sync(context)
 
         context.add_init_script("""
@@ -792,6 +803,10 @@ def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
         finally:
             try:
                 context.close()
+            except Exception:
+                pass
+            try:
+                browser.close()
             except Exception:
                 pass
 
