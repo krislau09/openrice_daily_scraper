@@ -1,783 +1,849 @@
-"""
-OpenRice HK - New Restaurants Scraper (Cloud + Google Sheets Cache)
-"""
-
-import argparse
+import io
 import json
-import logging
-import random
 import re
-import shutil
-import subprocess
-import sys
-import tempfile
-import time
-from dataclasses import dataclass, asdict, field
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
-from urllib.parse import urljoin
 
 import pandas as pd
-from bs4 import BeautifulSoup
-from playwright.sync_api import sync_playwright, Page, BrowserContext, TimeoutError as PWTimeout
-from playwright_stealth import Stealth
+import streamlit as st
+import streamlit.components.v1 as components
+from openpyxl.worksheet.datavalidation import DataValidation
+from rapidfuzz import fuzz
+from shapely import wkt
+from shapely.geometry import Point, shape
+from shapely.prepared import prep
 
-from gsheet_storage import read_sheet_df, write_sheet_df
+import openrice_scraper_v1 as scraper
+from gsheet_storage import read_sheet_df
 
-BASE_URL = "https://www.openrice.com"
-LISTING_URL = "https://www.openrice.com/en/hongkong/restaurants?conditionId=2005"
-PROFILE_DIR = Path(tempfile.gettempdir()) / "openrice_browser_profile"
+# -----------------------------------------------------------------------------
+# App Configuration & Paths
+# -----------------------------------------------------------------------------
+st.set_page_config(page_title="OpenRice Reconciliation Portal", layout="wide")
+st.title("OpenRice & Salesforce Data Matching Portal")
 
-PRICE_RANGE_IDS = [1, 2, 3, 4, 5, 6]
-MAIN_DISTRICTS = ["hong-kong-island", "kowloon", "new-territories", "outlying-islands"]
+BASE_DIR = Path(__file__).parent
+POLYGON_CSV_PATH = BASE_DIR / "Area_Polygon.csv"
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
-LISTING_DELAY = 2.5
-DETAIL_DELAY = 1.5
-NAV_TIMEOUT = 45_000
+CUISINE_DICT_PATH = BASE_DIR / "cuisine_category_dictionary.csv"
+if not CUISINE_DICT_PATH.exists() and (BASE_DIR / "cuisine_category_dictionary").exists():
+    CUISINE_DICT_PATH = BASE_DIR / "cuisine_category_dictionary"
 
-POI_ID_RE = re.compile(r"/r-[^/?#]*-r(\d+)")
-POI_ID_CANONICAL_RE = re.compile(r"/r-[^/?#]*-r(\d+)/?$")
-HK_PHONE_RE = re.compile(r"(?:\+?852[\s\-]?)?[2-9]\d{3}[\s\-]?\d{4}")
+REPORT_DOWNLOAD_URL = "https://deliveryhero.lightning.force.com/lightning/r/Report/00ObO000008F6tJUAS/view?queryScope=userFolders"
 
-ALL_SCRAPED_TAB = "All_Scraped"
-NEW_TODAY_TAB = "New_Today"
-
-CSV_FIELDNAMES = [
-    "poi_id", "name", "local_name", "address_en", "address_zh",
-    "phone", "cuisine", "price_range", "branches",
-    "latitude", "longitude", "url", "scraped_at", "previous_scraped_date"
-]
-
-
-@dataclass
-class Restaurant:
-    poi_id: str
-    name: str
-    local_name: str = ""
-    address_en: str = ""
-    address_zh: str = ""
-    phone: str = ""
-    cuisine: str = ""
-    price_range: str = ""
-    branches: str = ""
-    latitude: str = ""
-    longitude: str = ""
-    url: str = ""
-    scraped_at: str = field(default_factory=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d"))
-    previous_scraped_date: str = ""
+# Initialize Session State
+if "uploaded_df" not in st.session_state:
+    st.session_state.uploaded_df = None
+if "scraped_df" not in st.session_state:
+    st.session_state.scraped_df = None
+if "all_history_df" not in st.session_state:
+    st.session_state.all_history_df = None
+if "matched_master_df" not in st.session_state:
+    st.session_state.matched_master_df = None
+if "checked_master_df" not in st.session_state:
+    st.session_state.checked_master_df = None
 
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%H:%M:%S",
-)
-log = logging.getLogger("openrice")
+# -----------------------------------------------------------------------------
+# Helper Functions: Cell Sanitization, Bracket Removal & Chinese Extraction
+# -----------------------------------------------------------------------------
+def clean_str(val) -> str:
+    """Returns a clean stripped string, converting None, NaN, or 'nan' to an empty string."""
+    if val is None or pd.isna(val):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() == "nan" else s
 
 
-def get_chromium_executable() -> Optional[str]:
-    """Finds system Chromium (from packages.txt on Streamlit Cloud) or Playwright's bundled Chromium."""
-    for candidate in ["/usr/bin/chromium", "/usr/bin/chromium-browser", shutil.which("chromium")]:
-        if candidate and Path(candidate).exists():
-            log.info("Using system Chromium at: %s", candidate)
-            return candidate
+def remove_bracketed_text(text: str) -> str:
+    """Removes content inside (), [], （）, and 【】 for cleaner matching."""
+    s = clean_str(text)
+    if not s:
+        return ""
+    cleaned = re.sub(r"\([^)]*\)|\[[^\]]*\]|（[^）]*）|【[^】]*】", " ", s)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned if cleaned else s
+
+
+def extract_chinese(text: str) -> str:
+    """Removes brackets and isolates CJK Chinese characters."""
+    clean = remove_bracketed_text(text)
+    if not clean:
+        return ""
+    chinese_chars = re.findall(r"[\u4e00-\u9fff\u3400-\u4dbf]", clean)
+    return "".join(chinese_chars)
+
+
+@st.cache_resource
+def load_area_polygons(csv_path: Path):
+    """Loads and pre-indexes polygons from Area_Polygon.csv using Shapely prep()."""
+    if not csv_path.exists():
+        return []
     try:
-        with sync_playwright() as pw:
-            exe = pw.chromium.executable_path
-            if exe and Path(exe).exists():
-                return exe
+        poly_df = pd.read_csv(csv_path)
     except Exception:
-        pass
-    log.info("Installing Playwright Chromium browser...")
-    subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=False)
-    return None
-
-
-def jittered_sleep(base: float) -> None:
-    time.sleep(base * random.uniform(0.7, 1.3))
-
-
-def split_address(raw_address: str) -> tuple[str, str]:
-    """Splits a bilingual address into (english_address, chinese_address)."""
-    if not raw_address:
-        return "", ""
-    raw_address = raw_address.strip()
-    match = re.search(r"[\u4e00-\u9fff]", raw_address)
-    if not match:
-        return raw_address, ""
-    cjk_start = match.start()
-    if cjk_start == 0:
-        return "", raw_address
-    address_en = raw_address[:cjk_start].strip().rstrip(",").strip()
-    address_zh = raw_address[cjk_start:].strip()
-    return address_en, address_zh
-
-
-def format_phone(raw_phone: Optional[str]) -> str:
-    """Sanitizes phone input into +852XXXXXXXX or +85200000000."""
-    if not raw_phone:
-        return "+85200000000"
-    digits = re.sub(r"\D", "", raw_phone)
-    if len(digits) == 11 and digits.startswith("852"):
-        digits = digits[3:]
-    if len(digits) == 8:
-        return f"+852{digits}"
-    return "+85200000000"
-
-
-def goto_and_wait_for_content(page: Page, url: str, *, marker_selector: str,
-                              max_wait_seconds: int = 30) -> bool:
-    log.info("Navigating to %s", url)
-    try:
-        page.goto(url, timeout=NAV_TIMEOUT, wait_until="domcontentloaded")
-    except PWTimeout:
-        log.warning("Initial goto timed out, will keep waiting")
-
-    deadline = time.time() + max_wait_seconds
-    while time.time() < deadline:
-        try:
-            count = page.locator(marker_selector).count()
-            if count > 0:
-                log.info("  -> content loaded (%d marker matches)", count)
-                return True
-        except Exception:
-            pass
-        body_text = ""
-        try:
-            body_text = page.locator("body").inner_text(timeout=2000)
-        except Exception:
-            pass
-        if body_text.strip().startswith("Please wait"):
-            log.info("  -> WAF challenge in progress, waiting...")
-        time.sleep(1.5)
-    log.error("Timed out waiting for content on %s", url)
-    return False
-
-
-HK_DISTRICTS = (
-    "Tsim Sha Tsui", "Causeway Bay", "Central", "Wan Chai", "Mong Kok",
-    "Kowloon City", "Sha Tin", "Tai Po", "Yuen Long", "Kennedy Town",
-    "Sheung Wan", "North Point", "Quarry Bay", "Tai Koo", "Aberdeen",
-    "Stanley", "Repulse Bay", "Discovery Bay", "Tung Chung", "Tseung Kwan O",
-    "Tsuen Wan", "Diamond Hill", "Kwun Tong", "Sai Wan Ho", "Shau Kei Wan",
-    "Sai Ying Pun", "Tin Hau", "Fortress Hill", "Admiralty", "Jordan",
-    "Yau Ma Tei", "Prince Edward", "Sham Shui Po", "Lai Chi Kok",
-    "Cheung Sha Wan", "Hung Hom", "To Kwa Wan", "Kowloon Bay", "Ngau Tau Kok",
-    "Lam Tin", "Yau Tong", "Sai Kung", "Hang Hau", "Po Lam", "Ma On Shan",
-    "Fo Tan", "Tai Wai", "Sheung Shui", "Fanling", "Tin Shui Wai", "Tuen Mun",
-    "Kowloon", "Hong Kong Island", "New Territories", "Lantau", "Cheung Chau",
-)
-
-
-def _split_card_text(card_text: str, name: str) -> tuple[str, str, str]:
-    parts = [p.strip() for p in card_text.split("|") if p.strip()]
-    parts = [p for p in parts if p != name]
-    address = cuisine = price_range = ""
-    for p in parts:
-        if not price_range and re.match(r"^\$[\d\-+ ,]+$", p):
-            price_range = p
-        elif any(d == p or p.endswith(d) for d in HK_DISTRICTS):
-            continue
-        elif not address and re.search(r"\d", p) and any(
-            kw in p for kw in ("/F", "Street", "Road", "Avenue", "Lane", "Square",
-                               "Building", "Plaza", "Tower", "Centre", "Center",
-                               "Mall", "Bazaar", "Hotel", "Court")
-        ):
-            address = p
-        elif not cuisine and "/" in p and "$" not in p and len(p) < 60:
-            cuisine = p
-    return address, cuisine, price_range
-
-
-def parse_listing_html(html: str) -> list[dict]:
-    soup = BeautifulSoup(html, "html.parser")
-    results = []
-    seen_ids = set()
-
-    canonical_anchors = soup.select("a.poi-list-cell-desktop-right-link-overlay[href]")
-
-    if not canonical_anchors:
-        canonical_anchors = [
-            a for a in soup.find_all("a", href=True)
-            if POI_ID_CANONICAL_RE.search(a["href"])
-        ]
-
-    for a in canonical_anchors:
-        href = a["href"]
-        m = POI_ID_RE.search(href)
-        if not m:
-            continue
-        poi_id = f"{m.group(1)}_HK_openrice"
-        if poi_id in seen_ids:
-            continue
-        seen_ids.add(poi_id)
-
-        card = a.find_parent(class_="poi-list-cell-desktop-right-top")
-        if card is None:
-            card = a
-            for _ in range(8):
-                if card.parent is None:
-                    break
-                card = card.parent
-                txt = card.get_text(" | ", strip=True)
-                if "$" in txt and len(txt) > 50:
-                    break
-
-        card_text = card.get_text(" | ", strip=True) if card else ""
-        parts = [p.strip() for p in card_text.split("|") if p.strip()]
-        name = parts[0] if parts else ""
-        if not name:
-            continue
-
-        clean_path = re.sub(r"(/r-[^/?#]*-r\d+).*", r"\1", href)
-        url = urljoin(BASE_URL, clean_path)
-
-        address, cuisine, price_range = _split_card_text(card_text, name)
-        results.append({
-            "poi_id": poi_id,
-            "name": name,
-            "url": url,
-            "address": address,
-            "cuisine": cuisine,
-            "price_range": price_range,
-        })
-
-    return results
-
-
-def parse_detail_html(page: Page, html: str, target_poi_id: str = "") -> dict:
-    soup = BeautifulSoup(html, "html.parser")
-    out = {
-        "phone": "",
-        "address_detail": "",
-        "price_range": "",
-        "branches": "1",
-        "local_name": "",
-        "latitude": "",
-        "longitude": "",
-    }
-
-    clean_id = target_poi_id.replace("_HK_openrice", "").strip()
-
-    try:
-        geo = page.evaluate(r"""(targetId) => {
-            try {
-                const s = window._saved_initial_state || window.__INITIAL_STATE__;
-                if (!s) return null;
-
-                const pd = s.services?.PoiDetailPage?.services?.poiDetail?.state?.data;
-                if (pd && (!targetId || String(pd.poiId) === String(targetId))) {
-                    if (pd.mapLatitude && pd.mapLongitude && Number(pd.mapLatitude) !== 0) {
-                        return { lat: String(pd.mapLatitude), lng: String(pd.mapLongitude) };
-                    }
-                }
-
-                const ps = s.services?.PoiCommonService?.state?.poiServices;
-                if (ps && (!targetId || String(ps.poiId) === String(targetId))) {
-                    if (ps.mapLatitude && ps.mapLongitude && Number(ps.mapLatitude) !== 0) {
-                        return { lat: String(ps.mapLatitude), lng: String(ps.mapLongitude) };
-                    }
-                }
-
-                if (targetId) {
-                    let result = null;
-                    function findTarget(obj) {
-                        if (!obj || typeof obj !== 'object' || result) return;
-                        if (String(obj.poiId) === String(targetId) && obj.mapLatitude && obj.mapLongitude) {
-                            if (Number(obj.mapLatitude) !== 0) {
-                                result = { lat: String(obj.mapLatitude), lng: String(obj.mapLongitude) };
-                                return;
-                            }
-                        }
-                        for (let k of Object.keys(obj)) {
-                            if (k === 'poiSuggestions' || k === 'suggestedPois') continue;
-                            findTarget(obj[k]);
-                            if (result) return;
-                        }
-                    }
-                    findTarget(s);
-                    if (result) return result;
-                }
-            } catch (e) {}
-            return null;
-        }""", clean_id)
-
-        if geo:
-            out["latitude"] = geo.get("lat", "")
-            out["longitude"] = geo.get("lng", "")
-    except Exception as e:
-        log.warning("Page evaluate geo failed: %s", e)
-
-    if not out["latitude"] or not out["longitude"]:
-        if clean_id:
-            pattern = rf'"poiId"\s*:\s*{clean_id}(?:(?!district).)*?"mapLatitude"\s*:\s*([-\d.]+)\s*,\s*"mapLongitude"\s*:\s*([-\d.]+)'
-            m = re.search(pattern, html, re.DOTALL)
-            if m and float(m.group(1)) != 0:
-                out["latitude"] = m.group(1)
-                out["longitude"] = m.group(2)
-
-    local_node = soup.select_one(
-        "div.pdhs-en-section, [class*='pdhs-en-section'], [class*='pdhs-sub-name']"
-    )
-    if local_node:
-        out["local_name"] = local_node.get_text(strip=True)
-
-    price_node = soup.select_one(
-        "a.pdhs-filter-tags-section-item[href*='priceRangeId'], a[href*='priceRangeId=']"
-    )
-    if price_node:
-        out["price_range"] = price_node.get_text(strip=True)
-
-    addr_node = soup.select_one(
-        ".pdid-location-section-address, "
-        "#pdid-location-section-address, "
-        "[class*='pdid-location-section-address'], "
-        "[data-testid*='pdid-location-section-address'], "
-        "[class*='pdhs-address'], "
-        "[itemprop='streetAddress']"
-    )
-    if addr_node:
-        out["address_detail"] = addr_node.get_text(" ", strip=True)
-
-    tel = soup.find("a", href=re.compile(r"^tel:"))
-    if tel:
-        out["phone"] = tel["href"].replace("tel:", "").strip()
-
-    if not out["phone"]:
-        header_area = soup.select_one(
-            "[class*='pdhs-'], [class*='poi-detail-header'], [class*='header-info']"
-        )
-        if header_area:
-            m = HK_PHONE_RE.search(header_area.get_text(" ", strip=True))
-            if m:
-                out["phone"] = m.group(0).strip()
-
-    if not out["phone"]:
-        for tag in soup.find_all("script", type="application/ld+json"):
-            try:
-                data = json.loads(tag.string or "")
-                items = data if isinstance(data, list) else [data]
-                for item in items:
-                    if isinstance(item, dict) and item.get("telephone"):
-                        out["phone"] = str(item["telephone"])
-                        break
-            except Exception:
-                continue
-            if out["phone"]:
-                break
-
-    if not out["phone"]:
-        m = HK_PHONE_RE.search(soup.get_text(" ", strip=True))
-        if m:
-            out["phone"] = m.group(0).strip()
-
-    branch_node = soup.select_one(
-        "span.pdid-contact-section-branch-text, [class*='pdid-contact-section-branch-text']"
-    )
-    if branch_node:
-        text = branch_node.get_text(strip=True)
-        match = re.search(r"\((\d+)\)", text) or re.search(r"\d+", text)
-        if match:
-            out["branches"] = match.group(1) if match.lastindex else match.group(0)
-
-    return out
-
-
-_EXPECTED_COUNTS: dict[tuple[str, int], int] = {
-    ("hong-kong-island", 1): 57,  ("kowloon", 1): 128,
-    ("new-territories", 1): 89,   ("outlying-islands", 1): 4,
-    ("hong-kong-island", 2): 97,  ("kowloon", 2): 177,
-    ("new-territories", 2): 107,  ("outlying-islands", 2): 4,
-    ("hong-kong-island", 3): 51,  ("kowloon", 3): 44,
-    ("new-territories", 3): 30,   ("outlying-islands", 3): 4,
-    ("hong-kong-island", 4): 38,  ("kowloon", 4): 15,
-    ("new-territories", 4): 3,    ("outlying-islands", 4): 3,
-    ("hong-kong-island", 5): 15,  ("kowloon", 5): 4,
-    ("hong-kong-island", 6): 1,
-}
-_RETRY_FRACTION = 0.5
-_RETRY_HARD_THRESHOLD = 20
-MAX_QUERY_RETRIES = 3
-
-
-def _single_scroll_pass(page: Page, url: str, max_scrolls: int, label: str) -> list[dict]:
-    ok = goto_and_wait_for_content(
-        page, url,
-        marker_selector="a.poi-list-cell-desktop-right-link-overlay, a[href*='-r1'], a[href*='-r2']",
-        max_wait_seconds=30,
-    )
-    if not ok:
         return []
 
-    time.sleep(2)
-    seen_ids: set[str] = set()
-    last_card_count = 0
-    stable_rounds = 0
-    STABLE_ROUNDS_TO_STOP = 5
-    SCROLL_WAIT = 3.0
+    cols_lower = {col.lower().strip(): col for col in poly_df.columns}
+    dist_col = cols_lower.get("district") or cols_lower.get("district_name") or poly_df.columns[0]
+    area_col = cols_lower.get("area") or cols_lower.get("area_name") or cols_lower.get("sub_district") or poly_df.columns[1]
+    geom_col = cols_lower.get("polygon") or cols_lower.get("geometry") or cols_lower.get("wkt") or poly_df.columns[-1]
 
-    for scroll_idx in range(max_scrolls):
+    loaded_polygons = []
+    for _, row in poly_df.iterrows():
+        raw_geom = str(row[geom_col]).strip()
         try:
-            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        except Exception as e:
-            log.warning("Scroll failed: %s", e)
-            break
+            if raw_geom.upper().startswith(("POLYGON", "MULTIPOLYGON")):
+                geom = wkt.loads(raw_geom)
+            elif raw_geom.startswith("{"):
+                geom = shape(json.loads(raw_geom))
+            else:
+                continue
 
-        time.sleep(SCROLL_WAIT)
-
-        if stable_rounds >= 1:
-            try:
-                page.evaluate("window.scrollBy(0, -200)")
-                time.sleep(0.3)
-                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                time.sleep(SCROLL_WAIT)
-            except Exception:
-                pass
-
-        html = page.content()
-        cards = parse_listing_html(html)
-        new_in_batch = sum(1 for c in cards if c["poi_id"] not in seen_ids)
-        for c in cards:
-            seen_ids.add(c["poi_id"])
-
-        log.info("  [%s] scroll %d: %d total (+%d new)",
-                 label, scroll_idx + 1, len(cards), new_in_batch)
-
-        if len(cards) == last_card_count:
-            stable_rounds += 1
-            if stable_rounds >= STABLE_ROUNDS_TO_STOP:
-                log.info("  [%s] stable for %d rounds, stopping", label, STABLE_ROUNDS_TO_STOP)
-                break
-        else:
-            stable_rounds = 0
-            last_card_count = len(cards)
-
-    html = page.content()
-    cards = parse_listing_html(html)
-    if not cards:
-        log.warning("[%s] 0 cards parsed", label)
-    return cards
+            loaded_polygons.append({
+                "district": str(row[dist_col]).strip(),
+                "area": str(row[area_col]).strip(),
+                "prep_geom": prep(geom)
+            })
+        except Exception:
+            continue
+    return loaded_polygons
 
 
-def _scroll_and_collect(page: Page, url: str, max_scrolls: int, label: str,
-                        district: str = "", price_id: int = 0) -> list[dict]:
-    expected = _EXPECTED_COUNTS.get((district, price_id), 0)
-    best_cards: list[dict] = []
-
-    for attempt in range(1 + MAX_QUERY_RETRIES):
-        if attempt > 0:
-            prev = len(best_cards)
-            log.info("  [%s] WAF suspected (%d results, expected ~%d) — retry %d/%d",
-                     label, prev, expected, attempt, MAX_QUERY_RETRIES)
-            try:
-                page.goto(BASE_URL + "/en/hongkong/", timeout=NAV_TIMEOUT,
-                          wait_until="domcontentloaded")
-            except Exception:
-                pass
-            jittered_sleep(random.uniform(4, 8))
-
-        cards = _single_scroll_pass(page, url, max_scrolls, label)
-        if len(cards) > len(best_cards):
-            best_cards = cards
-
-        n = len(best_cards)
-        if n == 0:
-            break
-        if expected and n >= expected * _RETRY_FRACTION:
-            break
-        if not expected and n > _RETRY_HARD_THRESHOLD:
-            break
-        if attempt < MAX_QUERY_RETRIES:
-            log.info("  [%s] result %d still low, will retry", label, n)
-
-    return best_cards
-
-
-def _listing_url(district: str, price_range_id: int) -> str:
-    return (f"{BASE_URL}/en/hongkong/restaurants/district/{district}"
-            f"?sortBy=ORScoreDesc&conditionId=2005&priceRangeId={price_range_id}")
-
-
-def scrape_listings(context: BrowserContext, max_pages: int) -> list[dict]:
-    page = context.new_page()
-    page.set_default_timeout(NAV_TIMEOUT)
-
-    global_seen: set[str] = set()
-    all_cards: list[dict] = []
-
-    for price_id in PRICE_RANGE_IDS:
-        band_seen: set[str] = set()
-        band_cards: list[dict] = []
-
-        for district in MAIN_DISTRICTS:
-            label = f"price{price_id}/{district}"
-            url = _listing_url(district, price_id)
-            log.info("=== %s ===", label)
-            cards = _scroll_and_collect(page, url, max_pages, label,
-                                        district=district, price_id=price_id)
-            for c in cards:
-                if c["poi_id"] not in band_seen:
-                    band_cards.append(c)
-                    band_seen.add(c["poi_id"])
-
-            log.info("  [%s] %d this query, %d unique in band so far",
-                     label, len(cards), len(band_cards))
-            jittered_sleep(LISTING_DELAY)
-
-        new_global = 0
-        for c in band_cards:
-            if c["poi_id"] not in global_seen:
-                all_cards.append(c)
-                global_seen.add(c["poi_id"])
-                new_global += 1
-        log.info("Price band %d: %d unique in band, %d new globally (total: %d)",
-                 price_id, len(band_cards), new_global, len(all_cards))
-
-    page.close()
-    log.info("Total unique restaurants across all price bands: %d", len(all_cards))
-    return all_cards
-
-
-def enrich_with_details(context: BrowserContext, cards: list[dict]) -> list[Restaurant]:
-    page = context.new_page()
-    page.set_default_timeout(NAV_TIMEOUT)
-    restaurants: list[Restaurant] = []
-
-    DETAIL_MARKER = "h1, .pdhs-name, [class*='pdhs-'], .pdhs-filter-tags-section-item, [class*='poi-name']"
-
-    for i, card in enumerate(cards, 1):
-        log.info("Detail %d/%d: %s", i, len(cards), card["name"])
-        detail = {
-            "phone": "",
-            "address_detail": "",
-            "price_range": "",
-            "branches": "1",
-            "local_name": "",
-            "latitude": "",
-            "longitude": "",
-        }
-
-        for attempt in range(2):
-            try:
-                ok = goto_and_wait_for_content(
-                    page, card["url"],
-                    marker_selector=DETAIL_MARKER,
-                    max_wait_seconds=15,
-                )
-                if ok:
-                    time.sleep(0.8)
-                    detail = parse_detail_html(page, page.content(), card["poi_id"])
-                else:
-                    detail = parse_detail_html(page, page.content(), card["poi_id"])
-                break
-            except Exception as e:
-                log.warning("  -> attempt %d error: %s", attempt + 1, e)
-                try:
-                    page.close()
-                except Exception:
-                    pass
-                page = context.new_page()
-                page.set_default_timeout(NAV_TIMEOUT)
-                time.sleep(2)
-
-        raw_address = detail.get("address_detail") or card.get("address", "")
-        address_en, address_zh = split_address(raw_address)
-
-        raw_phone = detail.get("phone")
-        phone = format_phone(raw_phone)
-        price_range = detail.get("price_range") or card.get("price_range", "")
-        branches = detail.get("branches", "1")
-        local_name = detail.get("local_name", "")
-        latitude = detail.get("latitude", "")
-        longitude = detail.get("longitude", "")
-
-        restaurants.append(Restaurant(
-            poi_id=card["poi_id"],
-            name=card["name"],
-            local_name=local_name,
-            address_en=address_en,
-            address_zh=address_zh,
-            phone=phone,
-            cuisine=card.get("cuisine", ""),
-            price_range=price_range,
-            branches=branches,
-            latitude=latitude,
-            longitude=longitude,
-            url=card["url"],
-        ))
-
-        if i < len(cards):
-            jittered_sleep(DETAIL_DELAY)
-
-    page.close()
-    return restaurants
-
-
-def write_csv(df: pd.DataFrame, output_path: Path) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(output_path, index=False, encoding="utf-8")
-    log.info("Wrote %d rows to %s", len(df), output_path)
-
-
-def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
-        output_dir: str = "output") -> tuple[pd.DataFrame, pd.DataFrame]:
-    chromium_exe = get_chromium_executable()
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-
-    # 1. Load existing historical cache from Google Sheets
-    log.info("Loading historical scraped cache from Google Sheet (%s)...", ALL_SCRAPED_TAB)
+def find_district_and_area(lat, lng, polygons_data):
+    """Identifies (District, Area) for a given coordinate pair using point-in-polygon."""
     try:
-        history_df = read_sheet_df(ALL_SCRAPED_TAB)
-    except Exception as e:
-        log.warning("Could not load existing Google Sheet cache (starting fresh): %s", e)
-        history_df = pd.DataFrame(columns=CSV_FIELDNAMES)
+        lat_f = float(lat)
+        lng_f = float(lng)
+        pt = Point(lng_f, lat_f)
+    except (ValueError, TypeError):
+        return "", ""
 
-    existing_dates: dict[str, str] = {}
-    if not history_df.empty and "poi_id" in history_df.columns:
-        for _, row in history_df.iterrows():
-            pid = str(row.get("poi_id", "")).strip()
-            if pid:
-                existing_dates[pid] = str(row.get("scraped_at", "")).strip()
+    for item in polygons_data:
+        if item["prep_geom"].contains(pt):
+            return item["district"], item["area"]
+    return "", ""
 
-    log.info("Loaded %d previously scraped POI IDs from Google Sheet cache.", len(existing_dates))
 
-    with sync_playwright() as pw:
-        launch_kwargs = dict(
-            user_data_dir=str(PROFILE_DIR),
-            headless=not headed,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-            ],
-            user_agent=USER_AGENT,
-            viewport={"width": 1366, "height": 900},
-            locale="en-US",
-            timezone_id="Asia/Hong_Kong",
-        )
-        if chromium_exe:
-            launch_kwargs["executable_path"] = chromium_exe
+@st.cache_data
+def load_cuisine_dictionary(csv_path: Path) -> dict:
+    """Loads OpenRice cuisine -> Salesforce category mapping dictionary."""
+    if not csv_path.exists():
+        return {}
+    try:
+        df = pd.read_csv(csv_path)
+    except Exception:
+        return {}
 
-        context = pw.chromium.launch_persistent_context(**launch_kwargs)
-        Stealth().use_sync(context)
+    cols_lower = {col.lower().strip(): col for col in df.columns}
+    cuisine_col = (
+        cols_lower.get("openrice_cuisine")
+        or cols_lower.get("cuisine")
+        or cols_lower.get("cuisine_type")
+        or cols_lower.get("openrice cuisine")
+        or df.columns[0]
+    )
+    cat_col = (
+        cols_lower.get("sf_category")
+        or cols_lower.get("category")
+        or cols_lower.get("sf category")
+        or cols_lower.get("salesforce_category")
+        or df.columns[min(1, len(df.columns) - 1)]
+    )
 
-        context.add_init_script("""
-            window._saved_initial_state = null;
-            let _captured = null;
-            try {
-                Object.defineProperty(window, '__INITIAL_STATE__', {
-                    set(val) {
-                        _captured = val;
-                        window._saved_initial_state = val;
-                    },
-                    get() {
-                        return _captured;
-                    },
-                    configurable: true
-                });
-            } catch(e) {}
-        """)
+    mapping = {}
+    for _, r in df.iterrows():
+        key = str(r[cuisine_col]).strip().lower()
+        val = str(r[cat_col]).strip()
+        if key and val and key != "nan":
+            mapping[key] = val
+    return mapping
 
-        try:
-            log.info("Scraping listing pages...")
-            all_cards = scrape_listings(context, max_pages)
-            seen, unique_cards = set(), []
-            for c in all_cards:
-                if c["poi_id"] not in seen:
-                    unique_cards.append(c)
-                    seen.add(c["poi_id"])
 
-            log.info("Collected %d unique restaurants from listings", len(unique_cards))
-            if not unique_cards:
-                test_page = context.new_page()
-                try:
-                    test_page.goto(LISTING_URL, timeout=30_000, wait_until="domcontentloaded")
-                    time.sleep(3)
-                    title = test_page.title()
-                    snippet = test_page.locator("body").inner_text(timeout=3000)[:300].replace("\n", " ")
-                except Exception as diag_err:
-                    title, snippet = "N/A", str(diag_err)
-                finally:
-                    test_page.close()
-                raise RuntimeError(
-                    f"No restaurants found. OpenRice returned page title='{title}' | body='{snippet}'. "
-                    "If this shows 'Please wait' or 'Access Denied', OpenRice is blocking Streamlit Cloud's IP."
-                )
+def get_first_cuisine(raw_cuisine: str) -> str:
+    """Extracts the first cuisine from strings, lists, or delimited values."""
+    if not raw_cuisine or pd.isna(raw_cuisine):
+        return ""
+    raw_str = str(raw_cuisine).strip()
+    if raw_str.startswith("[") and raw_str.endswith("]"):
+        raw_str = re.sub(r"[\[\]'\"']", "", raw_str)
+    parts = re.split(r"[,/|;、，]", raw_str)
+    for p in parts:
+        cleaned = p.strip()
+        if cleaned:
+            return cleaned
+    return ""
 
-            # Filter ONLY brand-new restaurants for expensive detail-page scraping
-            new_cards = [c for c in unique_cards if c["poi_id"] not in existing_dates]
-            log.info("Filtered %d brand-new restaurants (skipping detail scrape for %d already in G-Sheet cache)",
-                     len(new_cards), len(unique_cards) - len(new_cards))
 
-            if no_detail:
-                new_restaurants = []
-                for c in new_cards:
-                    en, zh = split_address(c.get("address", ""))
-                    new_restaurants.append(Restaurant(
-                        poi_id=c["poi_id"],
-                        name=c["name"],
-                        local_name="",
-                        address_en=en,
-                        address_zh=zh,
-                        phone="+85200000000",
-                        cuisine=c.get("cuisine", ""),
-                        price_range=c.get("price_range", ""),
-                        branches="1",
-                        latitude="",
-                        longitude="",
-                        url=c["url"],
-                    ))
-            else:
-                log.info("Fetching detail pages for %d new restaurants...", len(new_cards))
-                new_restaurants = enrich_with_details(context, new_cards)
+def build_scraped_poi_index() -> dict:
+    """Builds an index of all scraped records by poi_id from Google Sheets & session state."""
+    poi_index = {}
 
-            new_df = pd.DataFrame([asdict(r) for r in new_restaurants], columns=CSV_FIELDNAMES)
+    try:
+        gsheet_all = read_sheet_df(scraper.ALL_SCRAPED_TAB)
+        if not gsheet_all.empty:
+            st.session_state.all_history_df = gsheet_all
+    except Exception:
+        gsheet_all = st.session_state.all_history_df if st.session_state.all_history_df is not None else pd.DataFrame()
 
-            # Merge new records into the master Google Sheet history
-            if not new_df.empty:
-                combined_df = pd.concat([history_df, new_df], ignore_index=True)
-                combined_df = combined_df.drop_duplicates(subset=["poi_id"], keep="first")
-            else:
-                combined_df = history_df.copy()
+    for df_source in [gsheet_all, st.session_state.scraped_df]:
+        if df_source is not None and not df_source.empty:
+            df_clean = df_source.copy().fillna("")
+            poi_col = next((c for c in df_clean.columns if c.lower().strip() in ["poi_id", "id", "poi"]), None)
+            if poi_col:
+                for _, row in df_clean.iterrows():
+                    pid = str(row[poi_col]).strip()
+                    if pid:
+                        poi_index[pid] = row.to_dict()
 
-            # Sync both tabs to Google Sheets
-            log.info("Syncing %d total records to '%s' and %d new records to '%s'...",
-                     len(combined_df), ALL_SCRAPED_TAB, len(new_df), NEW_TODAY_TAB)
-            write_sheet_df(ALL_SCRAPED_TAB, combined_df)
-            write_sheet_df(NEW_TODAY_TAB, new_df)
+    return poi_index
 
-            # Local temp backup
-            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            out_path = Path(tempfile.gettempdir()) / output_dir
-            write_csv(combined_df, out_path / f"openrice_hk_{today}.csv")
-            write_csv(new_df, out_path / f"openrice_hk_new_{today}.csv")
 
-            return combined_df, new_df
-        finally:
+# -----------------------------------------------------------------------------
+# STEP 1: Run Daily OpenRice Scraping Agent (`openrice_scraper_v1.py` + G-Sheet)
+# -----------------------------------------------------------------------------
+st.subheader("Step 1: Daily OpenRice Scraping & Google Sheet Cache")
+st.info("Scraped results and historical cache are synced directly to your shared Google Sheet (`All_Scraped` & `New_Today`).")
+
+col_run, col_load = st.columns(2)
+
+with col_run:
+    if st.button("Run New Scrape & Sync to Google Sheet", type="primary", use_container_width=True):
+        with st.spinner("Scraping OpenRice & syncing with Google Sheets... This may take several minutes."):
             try:
-                context.close()
-            except Exception:
-                pass
+                all_df, new_df = scraper.run(max_pages=200, no_detail=False, headed=False)
+                st.session_state.all_history_df = all_df
+                st.session_state.scraped_df = new_df
+                st.success(f"Scrape complete! Found **{len(new_df):,}** new restaurants (Total cached in Google Sheet: **{len(all_df):,}**).")
+            except Exception as e:
+                st.error(f"Scraper encountered an error: {e}")
+
+with col_load:
+    if st.button("Load Latest 'New_Today' from Google Sheet", use_container_width=True):
+        with st.spinner("Fetching cached records from Google Sheets..."):
+            try:
+                new_df = read_sheet_df(scraper.NEW_TODAY_TAB)
+                all_df = read_sheet_df(scraper.ALL_SCRAPED_TAB)
+                st.session_state.scraped_df = new_df
+                st.session_state.all_history_df = all_df
+                st.success(f"Loaded **{len(new_df):,}** records from `New_Today` (Total cached: **{len(all_df):,}**).")
+            except Exception as e:
+                st.error(f"Could not read Google Sheet: {e}")
+
+if st.session_state.scraped_df is not None:
+    with st.expander(f"Preview New Scraped Records ({len(st.session_state.scraped_df):,} rows)"):
+        st.dataframe(st.session_state.scraped_df.head(15), use_container_width=True)
+
+st.divider()
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--max-pages", type=int, default=200)
-    parser.add_argument("--no-detail", action="store_true")
-    parser.add_argument("--headed", action="store_true")
-    parser.add_argument("--output", type=str, default="output")
-    args = parser.parse_args()
-    run(max_pages=args.max_pages, no_detail=args.no_detail,
-        headed=args.headed, output_dir=args.output)
-    return 0
+# -----------------------------------------------------------------------------
+# STEP 2: Download Salesforce Account Report Link
+# -----------------------------------------------------------------------------
+st.subheader("Step 2: Download Internal Salesforce Report")
+col_btn, col_desc = st.columns([1, 4])
+with col_btn:
+    st.link_button("Download Report Link", url=REPORT_DOWNLOAD_URL, use_container_width=True)
+with col_desc:
+    st.caption("Click to trigger the download of your current internal accounts CSV from your internal system.")
+
+st.divider()
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+# -----------------------------------------------------------------------------
+# STEP 3: Upload Salesforce Account Report
+# -----------------------------------------------------------------------------
+st.subheader("Step 3: Upload Salesforce Account Report")
+uploaded_file = st.file_uploader("Select your internal accounts CSV", type=["csv"])
+
+if st.button("Upload All Account Data", type="primary"):
+    if uploaded_file is not None:
+        try:
+            st.session_state.uploaded_df = pd.read_csv(uploaded_file).fillna("")
+            st.success(f"Loaded {len(st.session_state.uploaded_df):,} accounts from uploaded CSV.")
+        except Exception as e:
+            st.error(f"Error reading uploaded CSV: {e}")
+    else:
+        st.warning("Please select a CSV file before clicking upload.")
+
+if st.session_state.uploaded_df is not None:
+    with st.expander(f"Preview Uploaded Salesforce Records ({len(st.session_state.uploaded_df):,} rows)"):
+        st.dataframe(st.session_state.uploaded_df.head(10), use_container_width=True)
+
+st.divider()
+
+
+# -----------------------------------------------------------------------------
+# STEP 4: Similarity Matching (Unscraped OpenRice Base vs SF Accounts)
+# -----------------------------------------------------------------------------
+st.subheader("Step 4: Similarity Matching")
+
+if st.session_state.uploaded_df is not None and st.session_state.scraped_df is not None:
+    scraped_source_df = st.session_state.scraped_df.copy()
+    if "previous_scraped_date" in scraped_source_df.columns:
+        unseen_mask = scraped_source_df["previous_scraped_date"].astype(str).str.strip().isin(["", "nan", "None"])
+        scraped_source_df = scraped_source_df[unseen_mask].copy()
+
+    if len(scraped_source_df) == 0:
+        st.warning("No new restaurants found to process (all records in this snapshot have already been scraped previously).")
+    else:
+        up_cols = list(st.session_state.uploaded_df.columns)
+        sc_cols = list(scraped_source_df.columns)
+
+        sc_name_idx = sc_cols.index("name") if "name" in sc_cols else 0
+        sc_local_idx = sc_cols.index("local_name") if "local_name" in sc_cols else min(1, len(sc_cols) - 1)
+        sc_addr_en_idx = sc_cols.index("address_en") if "address_en" in sc_cols else min(2, len(sc_cols) - 1)
+
+        sc_addr_zh_candidates = [c for c in sc_cols if c.lower() in ["address_zh", "address_local", "address_cn", "local_address", "address_chi"]]
+        sc_addr_zh_col_name = sc_addr_zh_candidates[0] if sc_addr_zh_candidates else None
+        sc_addr_zh_idx = sc_cols.index(sc_addr_zh_col_name) if sc_addr_zh_col_name else min(3, len(sc_cols) - 1)
+
+        sf_name_idx = up_cols.index("Account Name") if "Account Name" in up_cols else 0
+        sf_local_idx = up_cols.index("Local Account Name") if "Local Account Name" in up_cols else min(1, len(up_cols) - 1)
+        sf_addr_idx = up_cols.index("XAL AddressLine") if "XAL AddressLine" in up_cols else min(2, len(up_cols) - 1)
+
+        sf_grid_candidates = [c for c in up_cols if "grid" in c.lower().strip()]
+        sf_grid_col_name = sf_grid_candidates[0] if sf_grid_candidates else None
+        sf_grid_idx = up_cols.index(sf_grid_col_name) if sf_grid_col_name else min(3, len(up_cols) - 1)
+
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown(f"**Base: New OpenRice Restaurants ({len(scraped_source_df):,} records)**")
+            name_sc_col = st.selectbox("Scraped Restaurant Name (EN / Main)", sc_cols, index=sc_name_idx)
+            local_sc_col = st.selectbox("Scraped Restaurant Name (ZH / Local)", sc_cols, index=sc_local_idx)
+            addr_en_sc_col = st.selectbox("Scraped Restaurant Address (EN)", sc_cols, index=sc_addr_en_idx)
+            addr_zh_sc_col = st.selectbox("Scraped Restaurant Address (ZH)", sc_cols, index=sc_addr_zh_idx)
+
+        with col2:
+            st.markdown("**Candidate: Uploaded SF Columns**")
+            name_up_col = st.selectbox("SF Account Name (EN)", up_cols, index=sf_name_idx)
+            local_up_col = st.selectbox("SF Local Account Name (ZH)", up_cols, index=sf_local_idx)
+            addr_up_col = st.selectbox("SF Account Address", up_cols, index=sf_addr_idx)
+            grid_up_col = st.selectbox("SF Account Grid Column", up_cols, index=sf_grid_idx)
+
+        with st.expander("Scoring Configuration", expanded=False):
+            name_weight = st.slider("Name Weight (%)", min_value=0, max_value=100, value=60, step=5)
+            addr_weight = 100 - name_weight
+            st.caption(f"Formula: {name_weight}% (Best of Name Checks) + {addr_weight}% (Address)")
+
+        if st.button("Run Similarity Matching", type="primary"):
+            with st.spinner("Finding best Salesforce match for newly discovered restaurants..."):
+                matched_records = []
+                scraped_rows = scraped_source_df.to_dict("records")
+                sf_rows = st.session_state.uploaded_df.to_dict("records")
+
+                w_name = name_weight / 100.0
+                w_addr = addr_weight / 100.0
+
+                prepared_sf = []
+                for sf_row in sf_rows:
+                    raw_sf_name = clean_str(sf_row.get(name_up_col, ""))
+                    raw_sf_local = clean_str(sf_row.get(local_up_col, ""))
+                    raw_sf_addr = clean_str(sf_row.get(addr_up_col, ""))
+                    raw_sf_grid = clean_str(sf_row.get(grid_up_col, ""))
+
+                    clean_sf_zh = extract_chinese(raw_sf_local)
+                    clean_sf_name = remove_bracketed_text(raw_sf_name).lower()
+                    clean_sf_addr = remove_bracketed_text(raw_sf_addr).lower()
+
+                    prepared_sf.append({
+                        "raw_name": raw_sf_name,
+                        "raw_local": raw_sf_local,
+                        "raw_addr": raw_sf_addr,
+                        "raw_grid": raw_sf_grid,
+                        "match_name": clean_sf_name,
+                        "clean_zh": clean_sf_zh,
+                        "match_addr": clean_sf_addr,
+                    })
+
+                for sc_row in scraped_rows:
+                    raw_sc_poi = clean_str(sc_row.get("poi_id", ""))
+                    raw_sc_name_en = clean_str(sc_row.get(name_sc_col, ""))
+                    raw_sc_name_zh = clean_str(sc_row.get(local_sc_col, ""))
+                    raw_sc_addr_en = clean_str(sc_row.get(addr_en_sc_col, ""))
+                    raw_sc_addr_zh = clean_str(sc_row.get(addr_zh_sc_col, ""))
+
+                    match_sc_name = remove_bracketed_text(raw_sc_name_en).lower()
+                    match_sc_addr = remove_bracketed_text(raw_sc_addr_en).lower()
+
+                    clean_sc_local = remove_bracketed_text(raw_sc_name_zh).lower()
+                    sc_local_zh = extract_chinese(raw_sc_name_zh)
+                    sc_name_zh = extract_chinese(raw_sc_name_en)
+
+                    best_match = None
+                    best_combined_score = -1.0
+
+                    for sf_item in prepared_sf:
+                        score_1 = fuzz.token_sort_ratio(match_sc_name, sf_item["match_name"])
+
+                        score_2 = 0.0
+                        if sf_item["clean_zh"] and clean_sc_local:
+                            score_2 = max(
+                                fuzz.token_sort_ratio(clean_sc_local, sf_item["clean_zh"]),
+                                fuzz.token_set_ratio(clean_sc_local, sf_item["clean_zh"])
+                            )
+                            if sc_local_zh:
+                                score_2 = max(score_2, fuzz.token_sort_ratio(sc_local_zh, sf_item["clean_zh"]))
+
+                        score_3 = 0.0
+                        if sf_item["clean_zh"]:
+                            score_3 = max(
+                                fuzz.token_sort_ratio(match_sc_name, sf_item["clean_zh"]),
+                                fuzz.token_set_ratio(match_sc_name, sf_item["clean_zh"])
+                            )
+                            if sc_name_zh:
+                                score_3 = max(score_3, fuzz.token_sort_ratio(sc_name_zh, sf_item["clean_zh"]))
+
+                        score_4 = 0.0
+                        if clean_sc_local:
+                            score_4 = max(
+                                fuzz.token_sort_ratio(clean_sc_local, sf_item["match_name"]),
+                                fuzz.token_set_ratio(clean_sc_local, sf_item["match_name"])
+                            )
+                            if sc_local_zh:
+                                score_4 = max(score_4, fuzz.token_sort_ratio(sc_local_zh, sf_item["match_name"]))
+
+                        effective_name_sim = max(score_1, score_2, score_3, score_4)
+                        addr_sim = fuzz.token_set_ratio(match_sc_addr, sf_item["match_addr"])
+                        combined_score = round((w_name * effective_name_sim) + (w_addr * addr_sim), 2)
+
+                        if combined_score > best_combined_score:
+                            best_combined_score = combined_score
+                            best_match = {
+                                "Scraped_POI_ID": raw_sc_poi,
+                                "Scraped_Eng_Name": raw_sc_name_en,
+                                "Scraped_Chinese_Name": raw_sc_name_zh,
+                                "Scraped_Eng_Address": raw_sc_addr_en,
+                                "Scraped_Chinese_Address": raw_sc_addr_zh,
+                                "SF_Grid": sf_item["raw_grid"],
+                                "SF_Account_Name": sf_item["raw_name"],
+                                "SF_Local_Account_Name": sf_item["raw_local"],
+                                "SF_Address": sf_item["raw_addr"],
+                                "Similarity_%": combined_score,
+                                "is_true": "",
+                                "Duplicate id": "",
+                                "Remarks": "",
+                                "_Similarity_Score": combined_score,
+                            }
+
+                    if best_match:
+                        matched_records.append(best_match)
+
+                st.session_state.matched_master_df = pd.DataFrame(matched_records)
+                st.success(f"Successfully matched {len(matched_records):,} new restaurants against SF accounts.")
+else:
+    st.info("Complete Step 1 (Run/Load Scraper) and Step 3 (Upload SF Accounts) to unlock similarity matching.")
+
+
+# -----------------------------------------------------------------------------
+# STEP 5: View & Export Results (Sorted Descending with Similarity %)
+# -----------------------------------------------------------------------------
+if st.session_state.matched_master_df is not None:
+    st.divider()
+    st.subheader("Step 5: View & Export Results")
+
+    OUTPUT_COLUMNS = [
+        "Scraped_POI_ID",           # Col A (1)
+        "Scraped_Eng_Name",         # Col B (2)
+        "Scraped_Chinese_Name",     # Col C (3)
+        "Scraped_Eng_Address",      # Col D (4)
+        "Scraped_Chinese_Address",  # Col E (5)
+        "SF_Grid",                  # Col F (6)
+        "SF_Account_Name",          # Col G (7)
+        "SF_Local_Account_Name",    # Col H (8)
+        "SF_Address",               # Col I (9)
+        "Similarity_%",             # Col J (10)
+        "is_true",                  # Col K (11)
+        "Duplicate id",             # Col L (12)
+        "Remarks",                  # Col M (13)
+    ]
+
+    master_raw = st.session_state.matched_master_df.sort_values(
+        by="Similarity_%", ascending=False
+    ).reset_index(drop=True)
+
+    master_df = master_raw[OUTPUT_COLUMNS].copy()
+    high_sim_df = master_raw[master_raw["Similarity_%"] >= 90.0][OUTPUT_COLUMNS].copy()
+    low_sim_df = master_raw[master_raw["Similarity_%"] < 90.0][OUTPUT_COLUMNS].copy()
+
+    tab1, tab2, tab3 = st.tabs([
+        f"Master Records ({len(master_df)})",
+        f"Similarity >= 90% ({len(high_sim_df)})",
+        f"Similarity < 90% ({len(low_sim_df)})"
+    ])
+
+    with tab1:
+        st.dataframe(master_df, use_container_width=True)
+    with tab2:
+        st.dataframe(high_sim_df, use_container_width=True)
+    with tab3:
+        st.dataframe(low_sim_df, use_container_width=True)
+
+    excel_buffer = io.BytesIO()
+    with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+        master_df.to_excel(writer, sheet_name="Master", index=False)
+        high_sim_df.to_excel(writer, sheet_name="Similarity_GTE_90", index=False)
+        low_sim_df.to_excel(writer, sheet_name="Similarity_LT_90", index=False)
+
+        workbook = writer.book
+
+        master_ws = workbook["Master"]
+        max_master_row = max(master_ws.max_row, 2)
+        for r in range(2, max_master_row + 1):
+            master_ws[f"K{r}"] = (
+                f'=IF(A{r}="","",IFERROR(VLOOKUP(A{r},\'Similarity_GTE_90\'!$A:$M,11,FALSE)&"",'
+                f'IFERROR(VLOOKUP(A{r},\'Similarity_LT_90\'!$A:$M,11,FALSE)&"","")))'
+            )
+            master_ws[f"L{r}"] = (
+                f'=IF(A{r}="","",IFERROR(VLOOKUP(A{r},\'Similarity_GTE_90\'!$A:$M,12,FALSE)&"",'
+                f'IFERROR(VLOOKUP(A{r},\'Similarity_LT_90\'!$A:$M,12,FALSE)&"","")))'
+            )
+            master_ws[f"M{r}"] = (
+                f'=IF(A{r}="","",IFERROR(VLOOKUP(A{r},\'Similarity_GTE_90\'!$A:$M,13,FALSE)&"",'
+                f'IFERROR(VLOOKUP(A{r},\'Similarity_LT_90\'!$A:$M,13,FALSE)&"","")))'
+            )
+
+        for sheet_name in ["Similarity_GTE_90", "Similarity_LT_90"]:
+            ws = workbook[sheet_name]
+            max_row = max(ws.max_row, 2) + 500
+
+            dv_is_true = DataValidation(type="list", formula1='"TRUE,FALSE"', allow_blank=True)
+            dv_is_true.errorTitle = "Invalid Selection"
+            dv_is_true.error = "Please select either TRUE or FALSE."
+            ws.add_data_validation(dv_is_true)
+            dv_is_true.add(f"K2:K{max_row}")
+
+            remarks_options = "closed_down,not_found_in_sf,shop,invalid,moved,renamed,wrong_closed"
+            dv_remarks = DataValidation(type="list", formula1=f'"{remarks_options}"', allow_blank=True)
+            dv_remarks.errorTitle = "Invalid Selection"
+            dv_remarks.error = "Please choose a valid remark from the picklist."
+            ws.add_data_validation(dv_remarks)
+            dv_remarks.add(f"M2:M{max_row}")
+
+    excel_buffer.seek(0)
+
+    st.download_button(
+        label="Download Multi-Tab Excel Workbook (.xlsx)",
+        data=excel_buffer,
+        file_name=f"openrice_matched_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary"
+    )
+
+st.divider()
+
+
+# -----------------------------------------------------------------------------
+# STEP 6: Upload Back the Checked Excel
+# -----------------------------------------------------------------------------
+st.subheader("Step 6: Upload Back Checked Excel")
+checked_file = st.file_uploader("Upload your reviewed Excel workbook (.xlsx)", type=["xlsx"])
+
+if st.button("Process Checked Excel", type="primary"):
+    if checked_file is not None:
+        try:
+            xl = pd.ExcelFile(checked_file)
+            target_sheet = "Master" if "Master" in xl.sheet_names else xl.sheet_names[0]
+            checked_master = pd.read_excel(xl, sheet_name=target_sheet, dtype=str).fillna("")
+
+            poi_col = next((c for c in checked_master.columns if c.lower().strip() in ["scraped_poi_id", "poi_id"]), checked_master.columns[0])
+            fields_to_backfill = ["is_true", "Duplicate id", "Remarks"]
+
+            sub_lookups = {f: {} for f in fields_to_backfill}
+            for sname in ["Similarity_GTE_90", "Similarity_LT_90"]:
+                if sname in xl.sheet_names:
+                    sub_df = pd.read_excel(xl, sheet_name=sname, dtype=str).fillna("")
+                    sub_poi = next((c for c in sub_df.columns if c.lower().strip() in ["scraped_poi_id", "poi_id"]), None)
+                    if sub_poi:
+                        for _, r in sub_df.iterrows():
+                            pid = str(r[sub_poi]).strip()
+                            for f in fields_to_backfill:
+                                matched_col = next((c for c in sub_df.columns if c.lower().strip() == f.lower()), None)
+                                if matched_col:
+                                    val = str(r[matched_col]).strip()
+                                    if val and val.lower() != "nan" and not val.startswith("="):
+                                        sub_lookups[f][pid] = val
+
+            for idx, r in checked_master.iterrows():
+                pid = str(r[poi_col]).strip()
+                for f in fields_to_backfill:
+                    matched_col = next((c for c in checked_master.columns if c.lower().strip() == f.lower()), None)
+                    if matched_col:
+                        cur_val = str(r.get(matched_col, "")).strip()
+                        if cur_val.startswith("="):
+                            checked_master.at[idx, matched_col] = sub_lookups[f].get(pid, "")
+                        elif (not cur_val or cur_val.lower() == "nan") and pid in sub_lookups[f]:
+                            checked_master.at[idx, matched_col] = sub_lookups[f][pid]
+
+            st.session_state.checked_master_df = checked_master
+            st.success(f"Successfully loaded '{target_sheet}' tab with {len(checked_master):,} records.")
+        except Exception as e:
+            st.error(f"Error processing uploaded Excel workbook: {e}")
+    else:
+        st.warning("Please upload a reviewed .xlsx file first.")
+
+if st.session_state.checked_master_df is not None:
+    with st.expander(f"Preview Checked Master Data ({len(st.session_state.checked_master_df):,} rows)"):
+        st.dataframe(st.session_state.checked_master_df.head(10), use_container_width=True)
+
+st.divider()
+
+
+# -----------------------------------------------------------------------------
+# STEP 7: Export Final Data Files (Two Separate Exports)
+# -----------------------------------------------------------------------------
+st.subheader("Step 7: Export Processed Reports")
+
+if st.session_state.checked_master_df is not None:
+    master_df = st.session_state.checked_master_df.copy()
+
+    rem_col = next((c for c in master_df.columns if c.lower().strip() == "remarks"), None)
+    poi_col = next((c for c in master_df.columns if c.lower().strip() in ["scraped_poi_id", "poi_id"]), None)
+    grid_col = next((c for c in master_df.columns if c.lower().strip() in ["sf_grid", "grid"]), None)
+    is_true_col = next((c for c in master_df.columns if c.lower().strip() == "is_true"), None)
+    dup_id_col = next((c for c in master_df.columns if c.lower().strip() in ["duplicate id", "duplicate_id"]), None)
+
+    if not rem_col or not poi_col:
+        st.error("Required columns ('Remarks' or 'Scraped_POI_ID') not found in Master data.")
+    else:
+        norm_rem_series = master_df[rem_col].astype(str).str.strip().str.lower().str.replace(" ", "_")
+        mask_not_found = (norm_rem_series == "not_found_in_sf")
+
+        # -------------------------------------------------------------------------
+        # EXPORT 1: Salesforce Leads CSV (Remarks == "not_found_in_sf")
+        # -------------------------------------------------------------------------
+        st.markdown("### 1. Salesforce Leads Import CSV (`Remarks == not_found_in_sf`)")
+        filtered_leads_master = master_df[mask_not_found].copy()
+        st.write(f"Found **{len(filtered_leads_master):,}** records marked as `not_found_in_sf`.")
+
+        if len(filtered_leads_master) > 0:
+            polygons_data = load_area_polygons(POLYGON_CSV_PATH)
+            cuisine_dict = load_cuisine_dictionary(CUISINE_DICT_PATH)
+            poi_index = build_scraped_poi_index()
+
+            lead_rows = []
+            for _, m_row in filtered_leads_master.iterrows():
+                poi_id = clean_str(m_row.get(poi_col, ""))
+                scraped_source = poi_index.get(poi_id, {})
+
+                eng_name = clean_str(m_row.get("Scraped_Eng_Name", scraped_source.get("name", "")))
+                chi_name = clean_str(m_row.get("Scraped_Chinese_Name", scraped_source.get("local_name", "")))
+                if eng_name and chi_name:
+                    company = f"{eng_name} {chi_name}"
+                else:
+                    company = eng_name or chi_name
+
+                url_keys = ["url", "website", "link", "openrice_url", "detail_url"]
+                website = ""
+                for k in url_keys:
+                    if clean_str(scraped_source.get(k, "")):
+                        website = clean_str(scraped_source.get(k, ""))
+                        break
+                if not website and poi_id:
+                    website = f"https://www.openrice.com/en/hongkong/r-p{poi_id}"
+
+                phone_keys = ["phone", "telephone", "tel", "mobile", "contact", "mobilephone", "phone_number"]
+                phone = ""
+                for k in phone_keys:
+                    if clean_str(scraped_source.get(k, "")):
+                        phone = clean_str(scraped_source.get(k, ""))
+                        break
+
+                raw_cuisine = clean_str(scraped_source.get("cuisine", scraped_source.get("cuisines", scraped_source.get("cuisine_type", ""))))
+                first_c = get_first_cuisine(raw_cuisine)
+                category = cuisine_dict.get(first_c.lower(), "")
+                if not category and first_c:
+                    category = cuisine_dict.get(remove_bracketed_text(first_c).lower(), "")
+
+                lat_val = scraped_source.get("latitude", scraped_source.get("lat", ""))
+                lng_val = scraped_source.get("longitude", scraped_source.get("lng", scraped_source.get("long", "")))
+                district, area = "", ""
+                if lat_val and lng_val and polygons_data:
+                    district, area = find_district_and_area(lat_val, lng_val, polygons_data)
+
+                street = clean_str(m_row.get("Scraped_Eng_Address", scraped_source.get("address_en", "")))
+                local_addr = clean_str(m_row.get("Scraped_Chinese_Address", scraped_source.get("address_zh", "")))
+
+                branch_keys = ["branches", "branch_count", "number_of_branches", "outlets", "branch"]
+                branches = ""
+                for k in branch_keys:
+                    if clean_str(scraped_source.get(k, "")):
+                        branches = clean_str(scraped_source.get(k, ""))
+                        break
+                if not branches:
+                    branches = "1"
+
+                lead_rows.append({
+                    "Lead Record Type": "FP Lead",
+                    "Company": company,
+                    "City": "Hong Kong",
+                    "LeadSource": "IMPORT",
+                    "FirstName": "x",
+                    "LastName": "x",
+                    "Status": "New",
+                    "Competitor": "Openrice.com",
+                    "Website": website,
+                    "Target Partner": "Basic Lead",
+                    "Price Range": "$$",
+                    "Delivery Service": "DH Delivery",
+                    "Description": f"{poi_id}#op_scrape_daily",
+                    "MobilePhone": phone,
+                    "Vertical": "Restaurant",
+                    "Vertical Segment": "Regular Restaurant",
+                    "Category": category,
+                    "Area": area,
+                    "District": district,
+                    "Street": street,
+                    "Local address line": local_addr,
+                    "Number of Outlets Per Chain": branches,
+                    "Platform": "Foodpanda",
+                    "Lead Data Origin": "Openrice"
+                })
+
+            lead_df = pd.DataFrame(lead_rows)
+            st.dataframe(lead_df, use_container_width=True)
+
+            csv_leads_data = lead_df.to_csv(index=False, encoding="utf-8-sig")
+            st.download_button(
+                label=f"Download {len(lead_df)} Leads as CSV",
+                data=csv_leads_data,
+                file_name=f"{datetime.now().strftime('%Y%m%d')}_bulk_insert_lead_op.csv",
+                mime="text/csv",
+                type="primary"
+            )
+        else:
+            st.info("No records marked as `not_found_in_sf` found.")
+
+        st.markdown("---")
+
+        # -------------------------------------------------------------------------
+        # EXPORT 2: Reconciliation CSV (Remarks != "not_found_in_sf")
+        # -------------------------------------------------------------------------
+        st.markdown("### 2. Reconciliation & Account Update CSV (`Remarks != not_found_in_sf`)")
+        st.caption("Exports `poi`, `grid` (mapped grid if is_true=TRUE; Duplicate id if is_true=FALSE), and `Remarks`.")
+
+        include_unreviewed = st.checkbox(
+            "Include unreviewed rows (rows with blank is_true and blank Remarks)",
+            value=False,
+            help="When unchecked, only records that have been reviewed (is_true, Duplicate id, or Remarks filled) are exported."
+        )
+
+        reconciliation_rows = []
+        for _, m_row in master_df.iterrows():
+            rem_val = clean_str(m_row.get(rem_col, ""))
+            norm_rem = rem_val.lower().replace(" ", "_")
+
+            if norm_rem == "not_found_in_sf":
+                continue
+
+            poi_val = clean_str(m_row.get(poi_col, ""))
+            grid_mapped = clean_str(m_row.get(grid_col, ""))
+            is_true_val = clean_str(m_row.get(is_true_col, "")).upper()
+            dup_id_val = clean_str(m_row.get(dup_id_col, ""))
+
+            if not include_unreviewed:
+                if not is_true_val and not rem_val and not dup_id_val:
+                    continue
+
+            if is_true_val == "TRUE":
+                target_grid = grid_mapped
+            elif is_true_val == "FALSE":
+                target_grid = dup_id_val
+            else:
+                target_grid = dup_id_val if dup_id_val else grid_mapped
+
+            reconciliation_rows.append({
+                "poi": poi_val,
+                "grid": target_grid,
+                "Remarks": rem_val
+            })
+
+        recon_df = pd.DataFrame(reconciliation_rows)
+        st.write(f"Found **{len(recon_df):,}** records matching this condition.")
+
+        if len(recon_df) > 0:
+            st.dataframe(recon_df, use_container_width=True)
+
+            csv_recon_data = recon_df.to_csv(index=False, encoding="utf-8-sig")
+            st.download_button(
+                label=f"Download {len(recon_df)} Reconciliation Records as CSV",
+                data=csv_recon_data,
+                file_name=f"{datetime.now().strftime('%Y%m%d')}_Existing_openrice_accounts.csv",
+                mime="text/csv",
+                type="primary"
+            )
+        else:
+            st.info("No records matching the reconciliation condition.")
+else:
+    st.info("Upload and process the reviewed Excel file in Step 6 to enable Step 7 exports.")
+
+
+# -----------------------------------------------------------------------------
+# STEP 8: Quick Copy Tag
+# -----------------------------------------------------------------------------
+st.divider()
+st.subheader("Step 8: Copy Tag")
+
+copy_tag_text = "#scrapping_op"
+
+copy_button_html = f"""
+<div style="display: flex; align-items: center; gap: 12px; font-family: sans-serif;">
+    <button id="copyBtn" onclick="copyTag()" style="
+        background-color: #FF4B4B;
+        color: white;
+        border: none;
+        padding: 9px 18px;
+        border-radius: 6px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: 0.2s;
+    ">Copy "{copy_tag_text}"</button>
+    <span id="copiedNotice" style="color: #0f9d58; font-weight: 600; display: none; font-size: 14px;">Copied to clipboard!</span>
+</div>
+<script>
+function copyTag() {{
+    const textToCopy = "{copy_tag_text}";
+    if (navigator.clipboard && window.isSecureContext) {{
+        navigator.clipboard.writeText(textToCopy).then(() => {{
+            showNotice();
+        }}).catch(err => {{
+            fallbackCopy(textToCopy);
+        }});
+    }} else {{
+        fallbackCopy(textToCopy);
+    }}
+}}
+
+function fallbackCopy(text) {{
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    try {{
+        document.execCommand("copy");
+        showNotice();
+    }} catch (e) {{
+        alert("Unable to auto-copy. Please copy manually: " + text);
+    }}
+    document.body.removeChild(textarea);
+}}
+
+function showNotice() {{
+    const notice = document.getElementById("copiedNotice");
+    notice.style.display = "inline";
+    setTimeout(() => {{
+        notice.style.display = "none";
+    }}, 2000);
+}}
+</script>
+"""
+
+col_action, col_preview = st.columns([1, 2])
+with col_action:
+    components.html(copy_button_html, height=50)
+with col_preview:
+    st.code(copy_tag_text, language="text")
