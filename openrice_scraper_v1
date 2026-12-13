@@ -1,22 +1,17 @@
 """
-OpenRice HK - New Restaurants Scraper (v3, Playwright)
-
-Setup (one-time):
-    pip install playwright beautifulsoup4 playwright-stealth
-    python -m playwright install chromium
-
-Usage:
-    python openrice_scraper.py --max-pages 2 --no-detail --headed
-    python openrice_scraper.py
+OpenRice HK - New Restaurants Scraper (Cloud + Google Sheets Cache)
 """
 
 import argparse
 import csv
 import json
 import logging
+import os
 import random
 import re
+import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, asdict, field
 from datetime import datetime, timezone
@@ -24,13 +19,17 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin
 
+import pandas as pd
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright, Page, BrowserContext, TimeoutError as PWTimeout
 from playwright_stealth import Stealth
 
+from gsheet_storage import read_sheet_df, write_sheet_df
+
 BASE_URL = "https://www.openrice.com"
 LISTING_URL = "https://www.openrice.com/en/hongkong/restaurants?conditionId=2005"
-PROFILE_DIR = Path(__file__).parent / ".browser_profile"
+# Use OS temp directory so cloud read-only app directories don't fail
+PROFILE_DIR = Path(tempfile.gettempdir()) / "openrice_browser_profile"
 
 PRICE_RANGE_IDS = [1, 2, 3, 4, 5, 6]
 MAIN_DISTRICTS = ["hong-kong-island", "kowloon", "new-territories", "outlying-islands"]
@@ -48,6 +47,15 @@ POI_ID_RE = re.compile(r"/r-[^/?#]*-r(\d+)")
 POI_ID_CANONICAL_RE = re.compile(r"/r-[^/?#]*-r(\d+)/?$")
 HK_PHONE_RE = re.compile(r"(?:\+?852[\s\-]?)?[2-9]\d{3}[\s\-]?\d{4}")
 
+ALL_SCRAPED_TAB = "All_Scraped"
+NEW_TODAY_TAB = "New_Today"
+
+CSV_FIELDNAMES = [
+    "poi_id", "name", "local_name", "address_en", "address_zh",
+    "phone", "cuisine", "price_range", "branches",
+    "latitude", "longitude", "url", "scraped_at", "previous_scraped_date"
+]
+
 
 @dataclass
 class Restaurant:
@@ -64,6 +72,7 @@ class Restaurant:
     longitude: str = ""
     url: str = ""
     scraped_at: str = field(default_factory=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+    previous_scraped_date: str = ""
 
 
 logging.basicConfig(
@@ -72,6 +81,19 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger("openrice")
+
+
+def ensure_playwright_chromium() -> None:
+    """Ensures Chromium binary is installed when running on Streamlit Cloud."""
+    try:
+        with sync_playwright() as pw:
+            exe = pw.chromium.executable_path
+            if exe and Path(exe).exists():
+                return
+    except Exception:
+        pass
+    log.info("Installing Playwright Chromium browser...")
+    subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=False)
 
 
 def jittered_sleep(base: float) -> None:
@@ -240,14 +262,12 @@ def parse_detail_html(page: Page, html: str, target_poi_id: str = "") -> dict:
 
     clean_id = target_poi_id.replace("_HK_openrice", "").strip()
 
-    # 1. Coordinates: Extract exclusively for the matching POI ID
     try:
         geo = page.evaluate(r"""(targetId) => {
             try {
                 const s = window._saved_initial_state || window.__INITIAL_STATE__;
                 if (!s) return null;
 
-                // Priority 1: Primary poiDetail record
                 const pd = s.services?.PoiDetailPage?.services?.poiDetail?.state?.data;
                 if (pd && (!targetId || String(pd.poiId) === String(targetId))) {
                     if (pd.mapLatitude && pd.mapLongitude && Number(pd.mapLatitude) !== 0) {
@@ -255,7 +275,6 @@ def parse_detail_html(page: Page, html: str, target_poi_id: str = "") -> dict:
                     }
                 }
 
-                // Priority 2: Primary poiServices record
                 const ps = s.services?.PoiCommonService?.state?.poiServices;
                 if (ps && (!targetId || String(ps.poiId) === String(targetId))) {
                     if (ps.mapLatitude && ps.mapLongitude && Number(ps.mapLatitude) !== 0) {
@@ -263,7 +282,6 @@ def parse_detail_html(page: Page, html: str, target_poi_id: str = "") -> dict:
                     }
                 }
 
-                // Priority 3: Deep search strictly matching targetId (ignores suggestions)
                 if (targetId) {
                     let result = null;
                     function findTarget(obj) {
@@ -284,7 +302,6 @@ def parse_detail_html(page: Page, html: str, target_poi_id: str = "") -> dict:
                     if (result) return result;
                 }
             } catch (e) {}
-
             return null;
         }""", clean_id)
 
@@ -294,7 +311,6 @@ def parse_detail_html(page: Page, html: str, target_poi_id: str = "") -> dict:
     except Exception as e:
         log.warning("Page evaluate geo failed: %s", e)
 
-    # Regex Fallback: Strict search matching only the current poiId block before district tags
     if not out["latitude"] or not out["longitude"]:
         if clean_id:
             pattern = rf'"poiId"\s*:\s*{clean_id}(?:(?!district).)*?"mapLatitude"\s*:\s*([-\d.]+)\s*,\s*"mapLongitude"\s*:\s*([-\d.]+)'
@@ -303,21 +319,18 @@ def parse_detail_html(page: Page, html: str, target_poi_id: str = "") -> dict:
                 out["latitude"] = m.group(1)
                 out["longitude"] = m.group(2)
 
-    # 2. Local / Alternative Name
     local_node = soup.select_one(
         "div.pdhs-en-section, [class*='pdhs-en-section'], [class*='pdhs-sub-name']"
     )
     if local_node:
         out["local_name"] = local_node.get_text(strip=True)
 
-    # 3. Price Range
     price_node = soup.select_one(
         "a.pdhs-filter-tags-section-item[href*='priceRangeId'], a[href*='priceRangeId=']"
     )
     if price_node:
         out["price_range"] = price_node.get_text(strip=True)
 
-    # 4. Address Detail
     addr_node = soup.select_one(
         ".pdid-location-section-address, "
         "#pdid-location-section-address, "
@@ -329,7 +342,6 @@ def parse_detail_html(page: Page, html: str, target_poi_id: str = "") -> dict:
     if addr_node:
         out["address_detail"] = addr_node.get_text(" ", strip=True)
 
-    # 5. Phone Number
     tel = soup.find("a", href=re.compile(r"^tel:"))
     if tel:
         out["phone"] = tel["href"].replace("tel:", "").strip()
@@ -362,7 +374,6 @@ def parse_detail_html(page: Page, html: str, target_poi_id: str = "") -> dict:
         if m:
             out["phone"] = m.group(0).strip()
 
-    # 6. Branch Count
     branch_node = soup.select_one(
         "span.pdid-contact-section-branch-text, [class*='pdid-contact-section-branch-text']"
     )
@@ -605,29 +616,39 @@ def enrich_with_details(context: BrowserContext, cards: list[dict]) -> list[Rest
     return restaurants
 
 
-def write_csv(restaurants: list[Restaurant], output_path: Path) -> None:
+def write_csv(df: pd.DataFrame, output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = [
-        "poi_id", "name", "local_name", "address_en", "address_zh",
-        "phone", "cuisine", "price_range", "branches",
-        "latitude", "longitude", "url", "scraped_at"
-    ]
-    with output_path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in restaurants:
-            writer.writerow(asdict(r))
-    log.info("Wrote %d rows to %s", len(restaurants), output_path)
+    df.to_csv(output_path, index=False, encoding="utf-8")
+    log.info("Wrote %d rows to %s", len(df), output_path)
 
 
 def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
-        output_dir: str = "output") -> Path:
+        output_dir: str = "output") -> tuple[pd.DataFrame, pd.DataFrame]:
+    ensure_playwright_chromium()
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 1. Load existing historical cache from Google Sheets
+    log.info("Loading historical scraped cache from Google Sheet (%s)...", ALL_SCRAPED_TAB)
+    try:
+        history_df = read_sheet_df(ALL_SCRAPED_TAB)
+    except Exception as e:
+        log.warning("Could not load existing Google Sheet cache (starting fresh): %s", e)
+        history_df = pd.DataFrame(columns=CSV_FIELDNAMES)
+
+    existing_dates: dict[str, str] = {}
+    if not history_df.empty and "poi_id" in history_df.columns:
+        for _, row in history_df.iterrows():
+            pid = str(row.get("poi_id", "")).strip()
+            if pid:
+                existing_dates[pid] = str(row.get("scraped_at", "")).strip()
+
+    log.info("Loaded %d previously scraped POI IDs from Google Sheet cache.", len(existing_dates))
+
     with sync_playwright() as pw:
         context = pw.chromium.launch_persistent_context(
             user_data_dir=str(PROFILE_DIR),
             headless=not headed,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"],
             user_agent=USER_AGENT,
             viewport={"width": 1366, "height": 900},
             locale="en-US",
@@ -635,7 +656,6 @@ def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
         )
         Stealth().use_sync(context)
 
-        # Intercept and store window.__INITIAL_STATE__ in memory before it gets deleted
         context.add_init_script("""
             window._saved_initial_state = null;
             let _captured = null;
@@ -661,15 +681,21 @@ def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
                 if c["poi_id"] not in seen:
                     unique_cards.append(c)
                     seen.add(c["poi_id"])
-            log.info("Collected %d unique restaurants", len(unique_cards))
+
+            log.info("Collected %d unique restaurants from listings", len(unique_cards))
             if not unique_cards:
                 raise RuntimeError("No restaurants found")
 
+            # Filter ONLY brand-new restaurants for expensive detail-page scraping
+            new_cards = [c for c in unique_cards if c["poi_id"] not in existing_dates]
+            log.info("Filtered %d brand-new restaurants (skipping detail scrape for %d already in G-Sheet cache)",
+                     len(new_cards), len(unique_cards) - len(new_cards))
+
             if no_detail:
-                restaurants = []
-                for c in unique_cards:
+                new_restaurants = []
+                for c in new_cards:
                     en, zh = split_address(c.get("address", ""))
-                    restaurants.append(Restaurant(
+                    new_restaurants.append(Restaurant(
                         poi_id=c["poi_id"],
                         name=c["name"],
                         local_name="",
@@ -684,19 +710,31 @@ def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
                         url=c["url"],
                     ))
             else:
-                log.info("Fetching detail pages for deeper info...")
-                restaurants = enrich_with_details(context, unique_cards)
+                log.info("Fetching detail pages for %d new restaurants...", len(new_cards))
+                new_restaurants = enrich_with_details(context, new_cards)
 
+            new_df = pd.DataFrame([asdict(r) for r in new_restaurants], columns=CSV_FIELDNAMES)
+
+            # Merge new records into the master Google Sheet history
+            if not new_df.empty:
+                combined_df = pd.concat([history_df, new_df], ignore_index=True)
+                combined_df = combined_df.drop_duplicates(subset=["poi_id"], keep="first")
+            else:
+                combined_df = history_df.copy()
+
+            # Sync both tabs to Google Sheets
+            log.info("Syncing %d total records to '%s' and %d new records to '%s'...",
+                     len(combined_df), ALL_SCRAPED_TAB, len(new_df), NEW_TODAY_TAB)
+            write_sheet_df(ALL_SCRAPED_TAB, combined_df)
+            write_sheet_df(NEW_TODAY_TAB, new_df)
+
+            # Also keep local temp backup if requested
             today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            output_path = Path(output_dir) / f"openrice_hk_{today}.csv"
-            write_csv(restaurants, output_path)
+            out_path = Path(tempfile.gettempdir()) / output_dir
+            write_csv(combined_df, out_path / f"openrice_hk_{today}.csv")
+            write_csv(new_df, out_path / f"openrice_hk_new_{today}.csv")
 
-            with_phone = sum(1 for r in restaurants if r.phone != "+85200000000")
-            with_addr = sum(1 for r in restaurants if r.address_en or r.address_zh)
-            with_geo = sum(1 for r in restaurants if r.latitude and r.longitude)
-            log.info("Coverage — valid phone: %d/%d, address: %d/%d, geo: %d/%d",
-                     with_phone, len(restaurants), with_addr, len(restaurants), with_geo, len(restaurants))
-            return output_path
+            return combined_df, new_df
         finally:
             try:
                 context.close()
