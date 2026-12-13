@@ -3,10 +3,8 @@ OpenRice HK - New Restaurants Scraper (Cloud + Google Sheets Cache)
 """
 
 import argparse
-import csv
 import json
 import logging
-import os
 import random
 import re
 import subprocess
@@ -28,7 +26,6 @@ from gsheet_storage import read_sheet_df, write_sheet_df
 
 BASE_URL = "https://www.openrice.com"
 LISTING_URL = "https://www.openrice.com/en/hongkong/restaurants?conditionId=2005"
-# Use OS temp directory so cloud read-only app directories don't fail
 PROFILE_DIR = Path(tempfile.gettempdir()) / "openrice_browser_profile"
 
 PRICE_RANGE_IDS = [1, 2, 3, 4, 5, 6]
@@ -728,7 +725,7 @@ def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
             write_sheet_df(ALL_SCRAPED_TAB, combined_df)
             write_sheet_df(NEW_TODAY_TAB, new_df)
 
-            # Also keep local temp backup if requested
+            # Local temp backup
             today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             out_path = Path(tempfile.gettempdir()) / output_dir
             write_csv(combined_df, out_path / f"openrice_hk_{today}.csv")
