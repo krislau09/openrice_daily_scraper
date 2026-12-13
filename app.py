@@ -1,13 +1,9 @@
 import io
 import json
 import re
-import subprocess
-import sys
-import tempfile
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
-import gdown
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
@@ -17,40 +13,31 @@ from shapely import wkt
 from shapely.geometry import Point, shape
 from shapely.prepared import prep
 
+import openrice_scraper_v1 as scraper
+from gsheet_storage import read_sheet_df
+
 # -----------------------------------------------------------------------------
-# App Configuration & Google Drive / Sheets Sources
+# App Configuration & Paths
 # -----------------------------------------------------------------------------
 st.set_page_config(page_title="OpenRice Reconciliation Portal", layout="wide")
 st.title("OpenRice & Salesforce Data Matching Portal")
 
 BASE_DIR = Path(__file__).parent
-OUTPUT_DIR = BASE_DIR / "output"
-SCRIPT_PATH = BASE_DIR / "openrice_daily.py"
+POLYGON_CSV_PATH = BASE_DIR / "Area_Polygon.csv"
 
-# Google Drive Folder ID for Past Output Records
-PAST_OUTPUT_GDRIVE_FOLDER_ID = "1e2Z_RxF4T6ll89Y7ZuOVTI2T-GGA4KJQ"
-PAST_OUTPUT_GDRIVE_URL = f"https://drive.google.com/drive/folders/{PAST_OUTPUT_GDRIVE_FOLDER_ID}"
+CUISINE_DICT_PATH = BASE_DIR / "cuisine_category_dictionary.csv"
+if not CUISINE_DICT_PATH.exists() and (BASE_DIR / "cuisine_category_dictionary").exists():
+    CUISINE_DICT_PATH = BASE_DIR / "cuisine_category_dictionary"
 
-# Google Sheets CSV Export URLs
-AREA_POLYGON_GSHEET_URL = (
-    "https://docs.google.com/spreadsheets/d/"
-    "1jpXdwOEUp9R3VT68CO3lpXAo9-dfvZCdt7jcFRDS-R4/export?format=csv&gid=0"
-)
-CUISINE_DICT_GSHEET_URL = (
-    "https://docs.google.com/spreadsheets/d/"
-    "1E_JVJ2VJg5UGyUfInhkA6BswML7ml-fUWTNTg2lan0I/export?format=csv&gid=0"
-)
-
-REPORT_DOWNLOAD_URL = (
-    "https://deliveryhero.lightning.force.com/lightning/r/Report/"
-    "00ObO000008F6tJUAS/view?queryScope=userFolders"
-)
+REPORT_DOWNLOAD_URL = "https://deliveryhero.lightning.force.com/lightning/r/Report/00ObO000008F6tJUAS/view?queryScope=userFolders"
 
 # Initialize Session State
 if "uploaded_df" not in st.session_state:
     st.session_state.uploaded_df = None
 if "scraped_df" not in st.session_state:
     st.session_state.scraped_df = None
+if "all_history_df" not in st.session_state:
+    st.session_state.all_history_df = None
 if "matched_master_df" not in st.session_state:
     st.session_state.matched_master_df = None
 if "checked_master_df" not in st.session_state:
@@ -87,16 +74,14 @@ def extract_chinese(text: str) -> str:
     return "".join(chinese_chars)
 
 
-@st.cache_resource(ttl=3600)
-def load_area_polygons(gsheet_url: str):
-    """Loads and pre-indexes polygons from Google Sheets using Shapely prep()."""
-    try:
-        poly_df = pd.read_csv(gsheet_url)
-    except Exception as e:
-        st.warning(f"Could not load Area Polygon Google Sheet: {e}")
+@st.cache_resource
+def load_area_polygons(csv_path: Path):
+    """Loads and pre-indexes polygons from Area_Polygon.csv using Shapely prep()."""
+    if not csv_path.exists():
         return []
-
-    if poly_df.empty:
+    try:
+        poly_df = pd.read_csv(csv_path)
+    except Exception:
         return []
 
     cols_lower = {col.lower().strip(): col for col in poly_df.columns}
@@ -118,7 +103,7 @@ def load_area_polygons(gsheet_url: str):
             loaded_polygons.append({
                 "district": str(row[dist_col]).strip(),
                 "area": str(row[area_col]).strip(),
-                "prep_geom": prep(geom),
+                "prep_geom": prep(geom)
             })
         except Exception:
             continue
@@ -140,16 +125,14 @@ def find_district_and_area(lat, lng, polygons_data):
     return "", ""
 
 
-@st.cache_data(ttl=3600)
-def load_cuisine_dictionary(gsheet_url: str) -> dict:
-    """Loads OpenRice cuisine -> Salesforce category mapping dictionary from Google Sheets."""
-    try:
-        df = pd.read_csv(gsheet_url)
-    except Exception as e:
-        st.warning(f"Could not load Cuisine Dictionary Google Sheet: {e}")
+@st.cache_data
+def load_cuisine_dictionary(csv_path: Path) -> dict:
+    """Loads OpenRice cuisine -> Salesforce category mapping dictionary."""
+    if not csv_path.exists():
         return {}
-
-    if df.empty:
+    try:
+        df = pd.read_csv(csv_path)
+    except Exception:
         return {}
 
     cols_lower = {col.lower().strip(): col for col in df.columns}
@@ -192,143 +175,65 @@ def get_first_cuisine(raw_cuisine: str) -> str:
     return ""
 
 
-@st.cache_data(ttl=1800)
-def fetch_gdrive_poi_index(folder_url: str) -> dict:
-    """Downloads CSV snapshots from the public Google Drive folder and indexes by poi_id."""
-    poi_index = {}
-    try:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            gdown.download_folder(url=folder_url, output=tmp_dir, quiet=True, use_cookies=False)
-            csv_files = sorted(Path(tmp_dir).rglob("openrice_hk_*.csv"))
-            for p in csv_files:
-                try:
-                    df = pd.read_csv(p, dtype=str).fillna("")
-                    poi_col = next((c for c in df.columns if c.lower().strip() in ["poi_id", "id", "poi"]), None)
-                    if poi_col:
-                        for _, row in df.iterrows():
-                            pid = str(row[poi_col]).strip()
-                            if pid:
-                                poi_index[pid] = row.to_dict()
-                except Exception:
-                    continue
-    except Exception as e:
-        st.warning(f"Could not sync past output records from Google Drive folder: {e}")
-    return poi_index
-
-
 def build_scraped_poi_index() -> dict:
-    """Builds an index of scraped records from Google Drive, local output/, and active session."""
-    # 1. Fetch historical records from Google Drive folder
-    poi_index = dict(fetch_gdrive_poi_index(PAST_OUTPUT_GDRIVE_URL))
+    """Builds an index of all scraped records by poi_id from Google Sheets & session state."""
+    poi_index = {}
 
-    # 2. Overlay any local output/ CSVs if running locally
-    if OUTPUT_DIR.exists():
-        csv_files = sorted(OUTPUT_DIR.glob("openrice_hk_*.csv"))
-        for p in csv_files:
-            try:
-                df = pd.read_csv(p, dtype=str).fillna("")
-                poi_col = next((c for c in df.columns if c.lower().strip() in ["poi_id", "id", "poi"]), None)
-                if poi_col:
-                    for _, row in df.iterrows():
-                        pid = str(row[poi_col]).strip()
-                        if pid:
-                            poi_index[pid] = row.to_dict()
-            except Exception:
-                continue
+    # 1. Load from Google Sheet historical cache (`All_Scraped`)
+    try:
+        gsheet_all = read_sheet_df(scraper.ALL_SCRAPED_TAB)
+        if not gsheet_all.empty:
+            st.session_state.all_history_df = gsheet_all
+    except Exception:
+        gsheet_all = st.session_state.all_history_df if st.session_state.all_history_df is not None else pd.DataFrame()
 
-    # 3. Overlay current active session DataFrame
-    if st.session_state.scraped_df is not None:
-        df_mem = st.session_state.scraped_df.copy().fillna("")
-        poi_col = next((c for c in df_mem.columns if c.lower().strip() in ["poi_id", "id", "poi"]), None)
-        if poi_col:
-            for _, row in df_mem.iterrows():
-                pid = str(row[poi_col]).strip()
-                if pid:
-                    poi_index[pid] = row.to_dict()
+    for df_source in [gsheet_all, st.session_state.scraped_df]:
+        if df_source is not None and not df_source.empty:
+            df_clean = df_source.copy().fillna("")
+            poi_col = next((c for c in df_clean.columns if c.lower().strip() in ["poi_id", "id", "poi"]), None)
+            if poi_col:
+                for _, row in df_clean.iterrows():
+                    pid = str(row[poi_col]).strip()
+                    if pid:
+                        poi_index[pid] = row.to_dict()
 
     return poi_index
 
 
 # -----------------------------------------------------------------------------
-# STEP 1: Load OpenRice Scraped Data
+# STEP 1: Run Daily OpenRice Scraping Agent (`openrice_scraper_v1.py` + G-Sheet)
 # -----------------------------------------------------------------------------
-st.subheader("Step 1: Load OpenRice Scraped Data")
-col_info, col_drive_link = st.columns([3, 1])
-with col_info:
-    st.info("The application automatically filters for **new restaurants only** (excluding records with a `previous_scraped_date`).")
-with col_drive_link:
-    st.link_button("Open Past Outputs (Drive)", url=PAST_OUTPUT_GDRIVE_URL, use_container_width=True)
+st.subheader("Step 1: Daily OpenRice Scraping & Google Sheet Cache")
+st.info("Scraped results and historical cache are synced directly to your shared Google Sheet (`All_Scraped` & `New_Today`).")
 
-tab_cloud_upload, tab_local_run = st.tabs(["Upload Scraped CSV (Online / Cloud)", "Run Local Scraper Script"])
+col_run, col_load = st.columns(2)
 
-with tab_cloud_upload:
-    scraped_csv_upload = st.file_uploader(
-        "Upload your daily OpenRice CSV (`openrice_hk_new_YYYY-MM-DD.csv` or full snapshot)",
-        type=["csv"],
-        key="scraped_csv_uploader",
-    )
-    if st.button("Load Scraped CSV", type="primary"):
-        if scraped_csv_upload is not None:
+with col_run:
+    if st.button("Run New Scrape & Sync to Google Sheet", type="primary", use_container_width=True):
+        with st.spinner("Scraping OpenRice & syncing with Google Sheets... This may take several minutes."):
             try:
-                raw_sc_df = pd.read_csv(scraped_csv_upload).fillna("")
-                if "previous_scraped_date" in raw_sc_df.columns:
-                    mask_new = raw_sc_df["previous_scraped_date"].astype(str).str.strip().isin(["", "nan", "None"])
-                    filtered_sc_df = raw_sc_df[mask_new].copy()
-                    st.info(
-                        f"Filtered {len(filtered_sc_df):,} new records "
-                        f"(excluded {len(raw_sc_df) - len(filtered_sc_df):,} previously seen records)."
-                    )
-                    st.session_state.scraped_df = filtered_sc_df
-                else:
-                    st.session_state.scraped_df = raw_sc_df
-                    st.success(f"Loaded {len(raw_sc_df):,} scraped restaurants.")
+                all_df, new_df = scraper.run(max_pages=200, no_detail=False, headed=False)
+                st.session_state.all_history_df = all_df
+                st.session_state.scraped_df = new_df
+                st.success(f"Scrape complete! Found **{len(new_df):,}** new restaurants (Total cached in Google Sheet: **{len(all_df):,}**).")
             except Exception as e:
-                st.error(f"Error reading uploaded OpenRice CSV: {e}")
-        else:
-            st.warning("Please select an OpenRice CSV file first.")
+                st.error(f"Scraper encountered an error: {e}")
 
-with tab_local_run:
-    st.caption("Use this option only when running locally on a machine with Playwright/browser drivers installed.")
-    if st.button("Run Daily OpenRice Agent"):
-        if not SCRIPT_PATH.exists():
-            st.error(f"Scraper script not found at: {SCRIPT_PATH.resolve()}")
-        else:
-            with st.spinner("Running openrice_daily.py (scraping & diffing)... Check terminal console for output."):
-                process = subprocess.run([sys.executable, str(SCRIPT_PATH)], capture_output=True, text=True)
-
-            if process.returncode != 0:
-                st.error("Scraper encountered an error during execution.")
-                with st.expander("View Script Error Log"):
-                    st.code(process.stderr or process.stdout)
-            else:
-                today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-                new_csv_path = OUTPUT_DIR / f"openrice_hk_new_{today_str}.csv"
-                full_csv_path = OUTPUT_DIR / f"openrice_hk_{today_str}.csv"
-
-                loaded_df = None
-                if new_csv_path.exists():
-                    loaded_df = pd.read_csv(new_csv_path).fillna("")
-                    st.success(f"Loaded {len(loaded_df):,} newly added restaurants from `{new_csv_path.name}`.")
-                elif full_csv_path.exists():
-                    raw_full_df = pd.read_csv(full_csv_path).fillna("")
-                    if "previous_scraped_date" in raw_full_df.columns:
-                        mask_new = raw_full_df["previous_scraped_date"].astype(str).str.strip().isin(["", "nan", "None"])
-                        loaded_df = raw_full_df[mask_new].copy()
-                        st.info(
-                            f"Filtered {len(loaded_df):,} new records from `{full_csv_path.name}` "
-                            f"(excluded {len(raw_full_df) - len(loaded_df):,} previously seen records)."
-                        )
-                    else:
-                        loaded_df = raw_full_df
-                        st.warning(f"No previous date column found. Loaded all {len(loaded_df):,} records.")
-                else:
-                    st.error("Neither the daily diff nor snapshot file was found in the output directory.")
-
-                st.session_state.scraped_df = loaded_df
+with col_load:
+    if st.button("Load Latest 'New_Today' from Google Sheet", use_container_width=True):
+        with st.spinner("Fetching cached records from Google Sheets..."):
+            try:
+                new_df = read_sheet_df(scraper.NEW_TODAY_TAB)
+                all_df = read_sheet_df(scraper.ALL_SCRAPED_TAB)
+                st.session_state.scraped_df = new_df
+                st.session_state.all_history_df = all_df
+                st.success(f"Loaded **{len(new_df):,}** records from `New_Today` (Total cached: **{len(all_df):,}**).")
+            except Exception as e:
+                st.error(f"Could not read Google Sheet: {e}")
 
 if st.session_state.scraped_df is not None:
     with st.expander(f"Preview New Scraped Records ({len(st.session_state.scraped_df):,} rows)"):
-        st.dataframe(st.session_state.scraped_df.head(10), use_container_width=True)
+        st.dataframe(st.session_state.scraped_df.head(15), use_container_width=True)
 
 st.divider()
 
@@ -341,7 +246,7 @@ col_btn, col_desc = st.columns([1, 4])
 with col_btn:
     st.link_button("Download Report Link", url=REPORT_DOWNLOAD_URL, use_container_width=True)
 with col_desc:
-    st.caption("Click to trigger the download of your current internal accounts CSV from Salesforce.")
+    st.caption("Click to trigger the download of your current internal accounts CSV from your internal system.")
 
 st.divider()
 
@@ -350,7 +255,7 @@ st.divider()
 # STEP 3: Upload Salesforce Account Report
 # -----------------------------------------------------------------------------
 st.subheader("Step 3: Upload Salesforce Account Report")
-uploaded_file = st.file_uploader("Select your internal accounts CSV", type=["csv"], key="sf_csv_uploader")
+uploaded_file = st.file_uploader("Select your internal accounts CSV", type=["csv"])
 
 if st.button("Upload All Account Data", type="primary"):
     if uploaded_file is not None:
@@ -381,7 +286,7 @@ if st.session_state.uploaded_df is not None and st.session_state.scraped_df is n
         scraped_source_df = scraped_source_df[unseen_mask].copy()
 
     if len(scraped_source_df) == 0:
-        st.warning("No new restaurants found to process (all records in this dataset have already been scraped previously).")
+        st.warning("No new restaurants found to process (all records in this snapshot have already been scraped previously).")
     else:
         up_cols = list(st.session_state.uploaded_df.columns)
         sc_cols = list(scraped_source_df.columns)
@@ -390,9 +295,7 @@ if st.session_state.uploaded_df is not None and st.session_state.scraped_df is n
         sc_local_idx = sc_cols.index("local_name") if "local_name" in sc_cols else min(1, len(sc_cols) - 1)
         sc_addr_en_idx = sc_cols.index("address_en") if "address_en" in sc_cols else min(2, len(sc_cols) - 1)
 
-        sc_addr_zh_candidates = [
-            c for c in sc_cols if c.lower() in ["address_zh", "address_local", "address_cn", "local_address", "address_chi"]
-        ]
+        sc_addr_zh_candidates = [c for c in sc_cols if c.lower() in ["address_zh", "address_local", "address_cn", "local_address", "address_chi"]]
         sc_addr_zh_col_name = sc_addr_zh_candidates[0] if sc_addr_zh_candidates else None
         sc_addr_zh_idx = sc_cols.index(sc_addr_zh_col_name) if sc_addr_zh_col_name else min(3, len(sc_cols) - 1)
 
@@ -472,44 +375,37 @@ if st.session_state.uploaded_df is not None and st.session_state.scraped_df is n
                     best_combined_score = -1.0
 
                     for sf_item in prepared_sf:
-                        # Check 1: Scraped Name vs SF Account Name
                         score_1 = fuzz.token_sort_ratio(match_sc_name, sf_item["match_name"])
 
-                        # Check 2: Scraped Chinese Name vs SF Local Account Name (Chinese part only)
                         score_2 = 0.0
                         if sf_item["clean_zh"] and clean_sc_local:
                             score_2 = max(
                                 fuzz.token_sort_ratio(clean_sc_local, sf_item["clean_zh"]),
-                                fuzz.token_set_ratio(clean_sc_local, sf_item["clean_zh"]),
+                                fuzz.token_set_ratio(clean_sc_local, sf_item["clean_zh"])
                             )
                             if sc_local_zh:
                                 score_2 = max(score_2, fuzz.token_sort_ratio(sc_local_zh, sf_item["clean_zh"]))
 
-                        # Check 3: Scraped Name vs SF Local Account Name's Chinese part only
                         score_3 = 0.0
                         if sf_item["clean_zh"]:
                             score_3 = max(
                                 fuzz.token_sort_ratio(match_sc_name, sf_item["clean_zh"]),
-                                fuzz.token_set_ratio(match_sc_name, sf_item["clean_zh"]),
+                                fuzz.token_set_ratio(match_sc_name, sf_item["clean_zh"])
                             )
                             if sc_name_zh:
                                 score_3 = max(score_3, fuzz.token_sort_ratio(sc_name_zh, sf_item["clean_zh"]))
 
-                        # Check 4: Scraped Chinese Name (if not null) vs SF Account Name
                         score_4 = 0.0
                         if clean_sc_local:
                             score_4 = max(
                                 fuzz.token_sort_ratio(clean_sc_local, sf_item["match_name"]),
-                                fuzz.token_set_ratio(clean_sc_local, sf_item["match_name"]),
+                                fuzz.token_set_ratio(clean_sc_local, sf_item["match_name"])
                             )
                             if sc_local_zh:
                                 score_4 = max(score_4, fuzz.token_sort_ratio(sc_local_zh, sf_item["match_name"]))
 
                         effective_name_sim = max(score_1, score_2, score_3, score_4)
-
-                        # Address similarity
                         addr_sim = fuzz.token_set_ratio(match_sc_addr, sf_item["match_addr"])
-
                         combined_score = round((w_name * effective_name_sim) + (w_addr * addr_sim), 2)
 
                         if combined_score > best_combined_score:
@@ -537,7 +433,7 @@ if st.session_state.uploaded_df is not None and st.session_state.scraped_df is n
                 st.session_state.matched_master_df = pd.DataFrame(matched_records)
                 st.success(f"Successfully matched {len(matched_records):,} new restaurants against SF accounts.")
 else:
-    st.info("Complete Step 1 (Load OpenRice Data) and Step 3 (Upload SF Accounts) to unlock similarity matching.")
+    st.info("Complete Step 1 (Run/Load Scraper) and Step 3 (Upload SF Accounts) to unlock similarity matching.")
 
 
 # -----------------------------------------------------------------------------
@@ -574,7 +470,7 @@ if st.session_state.matched_master_df is not None:
     tab1, tab2, tab3 = st.tabs([
         f"Master Records ({len(master_df)})",
         f"Similarity >= 90% ({len(high_sim_df)})",
-        f"Similarity < 90% ({len(low_sim_df)})",
+        f"Similarity < 90% ({len(low_sim_df)})"
     ])
 
     with tab1:
@@ -592,7 +488,6 @@ if st.session_state.matched_master_df is not None:
 
         workbook = writer.book
 
-        # 1. Apply Dynamic Linking Formulas to the Master Sheet (Columns K, L, M)
         master_ws = workbook["Master"]
         max_master_row = max(master_ws.max_row, 2)
         for r in range(2, max_master_row + 1):
@@ -609,7 +504,6 @@ if st.session_state.matched_master_df is not None:
                 f'IFERROR(VLOOKUP(A{r},\'Similarity_LT_90\'!$A:$M,13,FALSE)&"","")))'
             )
 
-        # 2. Apply Interactive Dropdowns to Review Tabs (Similarity_GTE_90 & Similarity_LT_90)
         for sheet_name in ["Similarity_GTE_90", "Similarity_LT_90"]:
             ws = workbook[sheet_name]
             max_row = max(ws.max_row, 2) + 500
@@ -634,7 +528,7 @@ if st.session_state.matched_master_df is not None:
         data=excel_buffer,
         file_name=f"openrice_matched_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary",
+        type="primary"
     )
 
 st.divider()
@@ -653,10 +547,7 @@ if st.button("Process Checked Excel", type="primary"):
             target_sheet = "Master" if "Master" in xl.sheet_names else xl.sheet_names[0]
             checked_master = pd.read_excel(xl, sheet_name=target_sheet, dtype=str).fillna("")
 
-            poi_col = next(
-                (c for c in checked_master.columns if c.lower().strip() in ["scraped_poi_id", "poi_id"]),
-                checked_master.columns[0],
-            )
+            poi_col = next((c for c in checked_master.columns if c.lower().strip() in ["scraped_poi_id", "poi_id"]), checked_master.columns[0])
             fields_to_backfill = ["is_true", "Duplicate id", "Remarks"]
 
             sub_lookups = {f: {} for f in fields_to_backfill}
@@ -700,7 +591,7 @@ st.divider()
 
 
 # -----------------------------------------------------------------------------
-# STEP 7: Export Final Data Files (Enriched via Google Drive & Google Sheets)
+# STEP 7: Export Final Data Files (Two Separate Exports)
 # -----------------------------------------------------------------------------
 st.subheader("Step 7: Export Processed Reports")
 
@@ -717,7 +608,7 @@ if st.session_state.checked_master_df is not None:
         st.error("Required columns ('Remarks' or 'Scraped_POI_ID') not found in Master data.")
     else:
         norm_rem_series = master_df[rem_col].astype(str).str.strip().str.lower().str.replace(" ", "_")
-        mask_not_found = norm_rem_series == "not_found_in_sf"
+        mask_not_found = (norm_rem_series == "not_found_in_sf")
 
         # -------------------------------------------------------------------------
         # EXPORT 1: Salesforce Leads CSV (Remarks == "not_found_in_sf")
@@ -727,17 +618,15 @@ if st.session_state.checked_master_df is not None:
         st.write(f"Found **{len(filtered_leads_master):,}** records marked as `not_found_in_sf`.")
 
         if len(filtered_leads_master) > 0:
-            with st.spinner("Loading reference tables and past scrape snapshots from Google Drive..."):
-                polygons_data = load_area_polygons(AREA_POLYGON_GSHEET_URL)
-                cuisine_dict = load_cuisine_dictionary(CUISINE_DICT_GSHEET_URL)
-                poi_index = build_scraped_poi_index()
+            polygons_data = load_area_polygons(POLYGON_CSV_PATH)
+            cuisine_dict = load_cuisine_dictionary(CUISINE_DICT_PATH)
+            poi_index = build_scraped_poi_index()
 
             lead_rows = []
             for _, m_row in filtered_leads_master.iterrows():
                 poi_id = clean_str(m_row.get(poi_col, ""))
                 scraped_source = poi_index.get(poi_id, {})
 
-                # 1. Company Name: Scraped English Name + " " + Scraped Chinese Name
                 eng_name = clean_str(m_row.get("Scraped_Eng_Name", scraped_source.get("name", "")))
                 chi_name = clean_str(m_row.get("Scraped_Chinese_Name", scraped_source.get("local_name", "")))
                 if eng_name and chi_name:
@@ -745,7 +634,6 @@ if st.session_state.checked_master_df is not None:
                 else:
                     company = eng_name or chi_name
 
-                # 2. Website URL
                 url_keys = ["url", "website", "link", "openrice_url", "detail_url"]
                 website = ""
                 for k in url_keys:
@@ -755,7 +643,6 @@ if st.session_state.checked_master_df is not None:
                 if not website and poi_id:
                     website = f"https://www.openrice.com/en/hongkong/r-p{poi_id}"
 
-                # 3. MobilePhone
                 phone_keys = ["phone", "telephone", "tel", "mobile", "contact", "mobilephone", "phone_number"]
                 phone = ""
                 for k in phone_keys:
@@ -763,27 +650,21 @@ if st.session_state.checked_master_df is not None:
                         phone = clean_str(scraped_source.get(k, ""))
                         break
 
-                # 4. SF_Category from cuisine Google Sheet
-                raw_cuisine = clean_str(
-                    scraped_source.get("cuisine", scraped_source.get("cuisines", scraped_source.get("cuisine_type", "")))
-                )
+                raw_cuisine = clean_str(scraped_source.get("cuisine", scraped_source.get("cuisines", scraped_source.get("cuisine_type", ""))))
                 first_c = get_first_cuisine(raw_cuisine)
                 category = cuisine_dict.get(first_c.lower(), "")
                 if not category and first_c:
                     category = cuisine_dict.get(remove_bracketed_text(first_c).lower(), "")
 
-                # 5. Area and District from Polygon Google Sheet lookup
                 lat_val = scraped_source.get("latitude", scraped_source.get("lat", ""))
                 lng_val = scraped_source.get("longitude", scraped_source.get("lng", scraped_source.get("long", "")))
                 district, area = "", ""
                 if lat_val and lng_val and polygons_data:
                     district, area = find_district_and_area(lat_val, lng_val, polygons_data)
 
-                # 6. Street and Local address line
                 street = clean_str(m_row.get("Scraped_Eng_Address", scraped_source.get("address_en", "")))
                 local_addr = clean_str(m_row.get("Scraped_Chinese_Address", scraped_source.get("address_zh", "")))
 
-                # 7. Number of Outlets Per Chain
                 branch_keys = ["branches", "branch_count", "number_of_branches", "outlets", "branch"]
                 branches = ""
                 for k in branch_keys:
@@ -817,7 +698,7 @@ if st.session_state.checked_master_df is not None:
                     "Local address line": local_addr,
                     "Number of Outlets Per Chain": branches,
                     "Platform": "Foodpanda",
-                    "Lead Data Origin": "Openrice",
+                    "Lead Data Origin": "Openrice"
                 })
 
             lead_df = pd.DataFrame(lead_rows)
@@ -829,7 +710,7 @@ if st.session_state.checked_master_df is not None:
                 data=csv_leads_data,
                 file_name=f"{datetime.now().strftime('%Y%m%d')}_bulk_insert_lead_op.csv",
                 mime="text/csv",
-                type="primary",
+                type="primary"
             )
         else:
             st.info("No records marked as `not_found_in_sf` found.")
@@ -845,7 +726,7 @@ if st.session_state.checked_master_df is not None:
         include_unreviewed = st.checkbox(
             "Include unreviewed rows (rows with blank is_true and blank Remarks)",
             value=False,
-            help="When unchecked, only records that have been reviewed (is_true, Duplicate id, or Remarks filled) are exported.",
+            help="When unchecked, only records that have been reviewed (is_true, Duplicate id, or Remarks filled) are exported."
         )
 
         reconciliation_rows = []
@@ -875,7 +756,7 @@ if st.session_state.checked_master_df is not None:
             reconciliation_rows.append({
                 "poi": poi_val,
                 "grid": target_grid,
-                "Remarks": rem_val,
+                "Remarks": rem_val
             })
 
         recon_df = pd.DataFrame(reconciliation_rows)
@@ -890,7 +771,7 @@ if st.session_state.checked_master_df is not None:
                 data=csv_recon_data,
                 file_name=f"{datetime.now().strftime('%Y%m%d')}_Existing_openrice_accounts.csv",
                 mime="text/csv",
-                type="primary",
+                type="primary"
             )
         else:
             st.info("No records matching the reconciliation condition.")
