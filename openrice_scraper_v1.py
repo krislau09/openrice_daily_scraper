@@ -1,5 +1,6 @@
 """
 OpenRice HK - New Restaurants Scraper (Cloud + Google Sheets Cache)
+Only scrapes detail pages for brand-new POI IDs not yet in Google Sheets.
 """
 
 import argparse
@@ -7,6 +8,7 @@ import json
 import logging
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -80,17 +82,31 @@ logging.basicConfig(
 log = logging.getLogger("openrice")
 
 
-def ensure_playwright_chromium() -> None:
-    """Ensures Chromium binary is installed when running on Streamlit Cloud."""
+def normalize_poi_key(raw_id: str) -> str:
+    """Extracts the core numeric POI ID (e.g., '1153883_HK_openrice' -> '1153883') for reliable matching."""
+    s = str(raw_id or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"(\d+)", s)
+    return m.group(1) if m else s.lower()
+
+
+def get_chromium_executable() -> Optional[str]:
+    """Finds system Chromium (from packages.txt on Streamlit Cloud) or Playwright's bundled Chromium."""
+    for candidate in ["/usr/bin/chromium", "/usr/bin/chromium-browser", shutil.which("chromium")]:
+        if candidate and Path(candidate).exists():
+            log.info("Using system Chromium at: %s", candidate)
+            return candidate
     try:
         with sync_playwright() as pw:
             exe = pw.chromium.executable_path
             if exe and Path(exe).exists():
-                return
+                return exe
     except Exception:
         pass
     log.info("Installing Playwright Chromium browser...")
     subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=False)
+    return None
 
 
 def jittered_sleep(base: float) -> None:
@@ -538,7 +554,13 @@ def scrape_listings(context: BrowserContext, max_pages: int) -> list[dict]:
     return all_cards
 
 
-def enrich_with_details(context: BrowserContext, cards: list[dict]) -> list[Restaurant]:
+def enrich_with_details(context: BrowserContext, cards: list[dict],
+                        existing_keys: set[str]) -> list[Restaurant]:
+    """Visits individual restaurant detail URLs ONLY for POI IDs not already in Google Sheets."""
+    if not cards:
+        log.info("0 new restaurants to scrape detail pages for. Skipping detail step.")
+        return []
+
     page = context.new_page()
     page.set_default_timeout(NAV_TIMEOUT)
     restaurants: list[Restaurant] = []
@@ -546,7 +568,12 @@ def enrich_with_details(context: BrowserContext, cards: list[dict]) -> list[Rest
     DETAIL_MARKER = "h1, .pdhs-name, [class*='pdhs-'], .pdhs-filter-tags-section-item, [class*='poi-name']"
 
     for i, card in enumerate(cards, 1):
-        log.info("Detail %d/%d: %s", i, len(cards), card["name"])
+        # Double-guard: ensure already-scraped POI ID is never visited
+        if normalize_poi_key(card["poi_id"]) in existing_keys:
+            log.info("Skipping already-cached POI %s (%s)", card["poi_id"], card["name"])
+            continue
+
+        log.info("Detail %d/%d [NEW]: %s (%s)", i, len(cards), card["name"], card["url"])
         detail = {
             "phone": "",
             "address_detail": "",
@@ -621,36 +648,46 @@ def write_csv(df: pd.DataFrame, output_path: Path) -> None:
 
 def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
         output_dir: str = "output") -> tuple[pd.DataFrame, pd.DataFrame]:
-    ensure_playwright_chromium()
+    chromium_exe = get_chromium_executable()
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1. Load existing historical cache from Google Sheets
+    # 1. Load existing historical cache from Google Sheets (fail-fast if connection fails)
     log.info("Loading historical scraped cache from Google Sheet (%s)...", ALL_SCRAPED_TAB)
-    try:
-        history_df = read_sheet_df(ALL_SCRAPED_TAB)
-    except Exception as e:
-        log.warning("Could not load existing Google Sheet cache (starting fresh): %s", e)
+    history_df = read_sheet_df(ALL_SCRAPED_TAB)
+    if history_df.empty:
         history_df = pd.DataFrame(columns=CSV_FIELDNAMES)
 
-    existing_dates: dict[str, str] = {}
-    if not history_df.empty and "poi_id" in history_df.columns:
-        for _, row in history_df.iterrows():
-            pid = str(row.get("poi_id", "")).strip()
-            if pid:
-                existing_dates[pid] = str(row.get("scraped_at", "")).strip()
+    existing_keys: set[str] = set()
+    if not history_df.empty:
+        poi_col = next((c for c in history_df.columns if c.lower().strip() in ["poi_id", "id", "poi"]), None)
+        if poi_col:
+            for val in history_df[poi_col]:
+                norm_k = normalize_poi_key(val)
+                if norm_k:
+                    existing_keys.add(norm_k)
 
-    log.info("Loaded %d previously scraped POI IDs from Google Sheet cache.", len(existing_dates))
+    log.info("Loaded %d existing POI IDs from '%s' (these detail URLs will be skipped).",
+             len(existing_keys), ALL_SCRAPED_TAB)
 
     with sync_playwright() as pw:
-        context = pw.chromium.launch_persistent_context(
+        launch_kwargs = dict(
             user_data_dir=str(PROFILE_DIR),
             headless=not headed,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"],
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+            ],
             user_agent=USER_AGENT,
             viewport={"width": 1366, "height": 900},
             locale="en-US",
             timezone_id="Asia/Hong_Kong",
         )
+        if chromium_exe:
+            launch_kwargs["executable_path"] = chromium_exe
+
+        context = pw.chromium.launch_persistent_context(**launch_kwargs)
         Stealth().use_sync(context)
 
         context.add_init_script("""
@@ -671,7 +708,7 @@ def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
         """)
 
         try:
-            log.info("Scraping listing pages...")
+            log.info("Scraping listing pages to discover new POI IDs...")
             all_cards = scrape_listings(context, max_pages)
             seen, unique_cards = set(), []
             for c in all_cards:
@@ -681,12 +718,31 @@ def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
 
             log.info("Collected %d unique restaurants from listings", len(unique_cards))
             if not unique_cards:
-                raise RuntimeError("No restaurants found")
+                test_page = context.new_page()
+                try:
+                    test_page.goto(LISTING_URL, timeout=30_000, wait_until="domcontentloaded")
+                    time.sleep(3)
+                    title = test_page.title()
+                    snippet = test_page.locator("body").inner_text(timeout=3000)[:300].replace("\n", " ")
+                except Exception as diag_err:
+                    title, snippet = "N/A", str(diag_err)
+                finally:
+                    test_page.close()
+                raise RuntimeError(
+                    f"No restaurants found. OpenRice returned page title='{title}' | body='{snippet}'. "
+                    "If this shows 'Please wait' or 'Access Denied', OpenRice is blocking Streamlit Cloud's IP."
+                )
 
-            # Filter ONLY brand-new restaurants for expensive detail-page scraping
-            new_cards = [c for c in unique_cards if c["poi_id"] not in existing_dates]
-            log.info("Filtered %d brand-new restaurants (skipping detail scrape for %d already in G-Sheet cache)",
-                     len(new_cards), len(unique_cards) - len(new_cards))
+            # Filter ONLY brand-new restaurants not in existing_keys
+            new_cards = [
+                c for c in unique_cards
+                if normalize_poi_key(c["poi_id"]) not in existing_keys
+            ]
+            skipped_count = len(unique_cards) - len(new_cards)
+            log.info(
+                "Cache filter summary: %d total listed | %d already in G-Sheet (SKIPPED) | %d brand-new to scrape",
+                len(unique_cards), skipped_count, len(new_cards)
+            )
 
             if no_detail:
                 new_restaurants = []
@@ -707,15 +763,16 @@ def run(max_pages: int = 200, no_detail: bool = False, headed: bool = False,
                         url=c["url"],
                     ))
             else:
-                log.info("Fetching detail pages for %d new restaurants...", len(new_cards))
-                new_restaurants = enrich_with_details(context, new_cards)
+                log.info("Fetching detail pages ONLY for %d brand-new restaurants...", len(new_cards))
+                new_restaurants = enrich_with_details(context, new_cards, existing_keys)
 
             new_df = pd.DataFrame([asdict(r) for r in new_restaurants], columns=CSV_FIELDNAMES)
 
             # Merge new records into the master Google Sheet history
             if not new_df.empty:
                 combined_df = pd.concat([history_df, new_df], ignore_index=True)
-                combined_df = combined_df.drop_duplicates(subset=["poi_id"], keep="first")
+                combined_df["_norm_key"] = combined_df["poi_id"].apply(normalize_poi_key)
+                combined_df = combined_df.drop_duplicates(subset=["_norm_key"], keep="first").drop(columns=["_norm_key"])
             else:
                 combined_df = history_df.copy()
 
