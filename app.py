@@ -179,7 +179,6 @@ def build_scraped_poi_index() -> dict:
     """Builds an index of all scraped records by poi_id from Google Sheets & session state."""
     poi_index = {}
 
-    # 1. Load from Google Sheet historical cache (`All_Scraped`)
     try:
         gsheet_all = read_sheet_df(scraper.ALL_SCRAPED_TAB)
         if not gsheet_all.empty:
